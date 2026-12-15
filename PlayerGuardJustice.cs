@@ -33,10 +33,18 @@ public sealed partial class Plugin
         internal readonly Dictionary<NeuralNPC, PlayerGuardOutcome> outcomes =
             new();
         internal string law = "";
+        internal TaskCompletionSource<bool>? responseReady;
+        internal bool responseDisplayed;
         internal bool responsesComplete;
         internal bool calculatingFines;
     }
 
+    private static readonly System.Reflection.FieldInfo ButtonLayoutField =
+        HarmonyLib.AccessTools.Field(typeof(DialogBox), "buttonOptionsLayoutGroup");
+    private Button? lockedLeaveButton;
+    private TextMeshProUGUI? lockedLeaveLabel;
+    private Color originalLeaveColor;
+    private bool originalLeaveState;
     private bool playerGuardTargetSelectionActive;
     private List<NeuralNPC>? activePlayerGuardLawTargets;
     private PlayerGuardAccusation? activePlayerGuardAccusation;
@@ -50,8 +58,19 @@ public sealed partial class Plugin
             return;
 
         currentSave.playerIsGuard = !currentSave.playerIsGuard;
+        if (!currentSave.playerIsGuard)
+            ResetPlayerGuardCase();
         SaveDatabase();
     }
+
+    private static bool IsConversationParticipant(NeuralNPC target) =>
+        NeuralNPC.currentActiveDialogNeuralNPC == target
+        || NeuralNPC.multiDialogParticipants?.Contains(target) == true;
+
+    internal bool CanAccuseParticipant(NeuralNPC target) =>
+        CanPlayerGuardActOn(target) && (!IsNpcJailed(target)
+            || NeuralNPC.multiDialogParticipants?.Any(npc =>
+                npc != null && !IsNpcJailed(npc) && !IsManagedGuardResponse(npc)) == true);
 
     internal bool CanPlayerGuardActOn(NeuralNPC? target)
     {
@@ -59,8 +78,8 @@ public sealed partial class Plugin
             && target != null
             && DialogBox.Instance != null
             && DialogBox.Instance.isOpen
-            && (NeuralNPC.currentActiveDialogNeuralNPC == target
-                || NeuralNPC.multiDialogParticipants?.Contains(target) == true)
+            && !DialogBox.Instance.endDialogQueued && RemainingSentenceHours == 0
+            && IsConversationParticipant(target)
             && !IsManagedGuardResponse(target);
     }
 
@@ -69,6 +88,8 @@ public sealed partial class Plugin
 
     internal bool PendingPlayerGuardResponsesComplete =>
         activePlayerGuardAccusation?.responsesComplete == true;
+
+    internal bool IsEnteringGuardLaw => activePlayerGuardLawTargets != null;
 
     internal bool IsPlayerGuardSetupActive =>
         playerGuardTargetSelectionActive
@@ -91,11 +112,7 @@ public sealed partial class Plugin
 
         List<NeuralNPC> candidates = GetPlayerGuardConversationParticipants(
             target)
-            .Where(candidate => !currentSave!.npcSentences.Any(sentence =>
-                string.Equals(
-                    sentence.npcKey,
-                    GetNpcKey(candidate),
-                    StringComparison.OrdinalIgnoreCase)))
+            .Where(candidate => !IsNpcJailed(candidate) && !IsManagedGuardResponse(candidate))
             .ToList();
         if (candidates.Count == 0)
         {
@@ -203,7 +220,7 @@ public sealed partial class Plugin
         if (targets.Count == 0 || !CanPlayerGuardActOn(targets[0]))
             return;
 
-        activePlayerGuardLawTargets = new List<NeuralNPC>(targets);
+        activePlayerGuardLawTargets = targets;
         string names = FormatNpcNames(targets);
         Log.LogInfo(
             "Opened the player guard law prompt for " + names + ".");
@@ -220,14 +237,13 @@ public sealed partial class Plugin
         IReadOnlyList<NeuralNPC> targets,
         string text)
     {
-        if (activePlayerGuardLawTargets == null
-            || !targets.SequenceEqual(activePlayerGuardLawTargets))
+        if (!ReferenceEquals(targets, activePlayerGuardLawTargets))
         {
             return;
         }
 
         activePlayerGuardLawTargets = null;
-        if (targets.Count == 0 || !CanPlayerGuardActOn(targets[0]))
+        if (targets.Count == 0 || targets.Any(target => !CanPlayerGuardActOn(target)))
         {
             Log.LogWarning(
                 "Player guard law submission lost its active conversation.");
@@ -255,6 +271,7 @@ public sealed partial class Plugin
         foreach (NeuralNPC accused in accusation.targets)
             accusation.outcomes[accused] = PlayerGuardOutcome.Undecided;
         activePlayerGuardAccusation = accusation;
+        ApplyPendingPlayerGuardLeaveLock(DialogBox.Instance);
         foreach (NeuralNPC participant in accusation.participants)
             SuppressJusticeDialogRumors(participant);
 
@@ -272,14 +289,18 @@ public sealed partial class Plugin
             string accusedNames = FormatNpcNames(accusation.targets);
             foreach (NeuralNPC accused in accusation.targets)
             {
-                if (!ReferenceEquals(activePlayerGuardAccusation, accusation)
-                    || DialogBox.Instance == null
-                    || !DialogBox.Instance.isOpen)
+                if (!IsPlayerGuardAccusationConversationActive(accusation))
+                    return;
+                if (!CanPlayerGuardActOn(accused))
                 {
+                    ResetPlayerGuardCase();
                     return;
                 }
 
-                bool displayed = false;
+                var ready = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                accusation.responseReady = ready;
+                accusation.responseDisplayed = false;
                 accused.GenerateSystemDialog(
                     "Formal guard accusation: " + Player.Instance.playerName
                     + " has accused " + accusedNames
@@ -289,33 +310,16 @@ public sealed partial class Plugin
                     + "explaining " + accused.Pronouns.His()
                     + " defense or admission. Do not decide the punishment; "
                     + "the player guard will decide it later.",
-                    () => displayed = true);
+                    () => accusation.responseDisplayed = true);
 
-                while (ReferenceEquals(activePlayerGuardAccusation, accusation)
-                    && DialogBox.Instance != null
-                    && DialogBox.Instance.isOpen
-                    && !displayed)
-                {
-                    await Task.Yield();
-                }
-                if (!ReferenceEquals(activePlayerGuardAccusation, accusation))
+                // QueryNPCFunctions restores talk controls in its finally block,
+                // after display and the speaker's function calls have finished.
+                if (!await ready.Task)
                     return;
-                while (DialogBox.Instance != null
-                    && DialogBox.Instance.isOpen
-                    && (DialogBox.Instance.isAnimatingText
-                        || NeuralNPC.npcFunctionsBeingInvoked))
-                {
-                    await Task.Yield();
-                }
-                await Task.Yield();
             }
 
-            if (!ReferenceEquals(activePlayerGuardAccusation, accusation)
-                || DialogBox.Instance == null
-                || !DialogBox.Instance.isOpen)
-            {
+            if (!IsPlayerGuardAccusationConversationActive(accusation))
                 return;
-            }
 
             accusation.responsesComplete = true;
             DialogBox.Instance.AddUpperButtonOption(new UpperButtonOption(
@@ -388,6 +392,8 @@ public sealed partial class Plugin
         }
         catch (Exception exception)
         {
+            if (!IsPlayerGuardAccusationConversationActive(accusation))
+                return;
             Log.LogError("Player guard punishment decision failed: " + exception);
             UpperNotificationUI.Instance?.OneOff(
                 "The punishment decision could not be prepared.");
@@ -420,9 +426,7 @@ public sealed partial class Plugin
             6,
             "root ::= \"0\" | non-zero-number | \"1000\"\n"
             + "non-zero-number ::= [1-9] [0-9]{0,2}");
-        int amount = Mathf.Abs(
-            APIModelHandler.HandleNoGrammarInt(answer, 100));
-        return Mathf.Clamp(amount, 0, 1000);
+        return ParseFine(answer);
     }
 
     private void ShowPlayerGuardPunishmentChoices(
@@ -474,7 +478,7 @@ public sealed partial class Plugin
         NeuralNPC accused = accusation.targets[0];
         int fineAmount = accusation.fineAmounts[accused];
         int sentenceHours = GetSentenceHours(fineAmount);
-        bool jailReady = GetAvailablePlayerGuardJailCellCount() > 0;
+        bool jailReady = IsJailReady(out _);
         DialogBox.Instance.DisplayTextNoDialog(
             "Decide " + accused.GetFinalName() + "'s outcome for breaking "
             + "the law: " + accusation.law,
@@ -494,13 +498,6 @@ public sealed partial class Plugin
                     : "Jail Unavailable",
                 () =>
                 {
-                    if (GetAvailablePlayerGuardJailCellCount() == 0)
-                    {
-                        UpperNotificationUI.Instance.OneOff(
-                            "No configured, loaded jail cell is available.");
-                        ShowSinglePlayerGuardPunishmentChoice(accusation);
-                        return;
-                    }
                     accusation.outcomes[accused] = PlayerGuardOutcome.Jail;
                     ApplyPlayerGuardPunishments(accusation);
                 },
@@ -559,31 +556,51 @@ public sealed partial class Plugin
             return;
         }
 
-        List<NeuralNPC> missingInventories = accusation.targets
-            .Where(accused =>
-                accusation.outcomes[accused] == PlayerGuardOutcome.Fine
-                && accused.GetComponent<WorldInventory>() == null)
-            .ToList();
-        if (missingInventories.Count > 0)
+        // Reserve all cells before charging anyone or moving the first prisoner.
+        int requiredCells = 0;
+        var prisoners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (NeuralNPC accused in accusation.targets)
         {
-            UpperNotificationUI.Instance.OneOff(
-                FormatNpcNames(missingInventories)
-                + " cannot be fined because no inventory is available. "
-                + "Choose jail or release instead.");
-            ShowPlayerGuardPunishmentChoices(accusation);
-            return;
+            if (!CanPlayerGuardActOn(accused) || IsNpcJailed(accused))
+            {
+                ResetPlayerGuardCase();
+                UpperNotificationUI.Instance.OneOff("The defendants changed. The case was cancelled.");
+                DialogBox.Instance.QueueDialogEnd();
+                return;
+            }
+            if (accusation.outcomes[accused] != PlayerGuardOutcome.Jail)
+                continue;
+            if (accused.GetComponent<EntityMover>() == null
+                || accused.GetComponent<NPCRoutineExecutor>() == null
+                || !prisoners.Add(GetNpcKey(accused)))
+            {
+                UpperNotificationUI.Instance.OneOff(
+                    "Cannot detain " + accused.GetFinalName() + ". Choose fine or release.");
+                ShowPlayerGuardPunishmentChoices(accusation);
+                return;
+            }
+            requiredCells++;
         }
 
-        int requiredCells = accusation.targets.Count(accused =>
-            accusation.outcomes[accused] == PlayerGuardOutcome.Jail);
-        int availableCells = GetAvailablePlayerGuardJailCellCount();
-        if (requiredCells > availableCells)
+        var cells = new Queue<JailCellSave>();
+        if (requiredCells > 0)
         {
-            UpperNotificationUI.Instance.OneOff(
-                requiredCells + " jail cells are required, but only "
-                + availableCells + " configured cells are available.");
-            ShowPlayerGuardPunishmentChoices(accusation);
-            return;
+            var destinations = new HashSet<Vector2Int>();
+            foreach (JailCellSave cell in AvailableCells())
+            {
+                if (destinations.Add(new Vector2Int(cell.destinationX, cell.destinationY)))
+                    cells.Enqueue(cell);
+                if (cells.Count == requiredCells)
+                    break;
+            }
+            if (cells.Count < requiredCells)
+            {
+                UpperNotificationUI.Instance.OneOff(
+                    requiredCells + " jail cells are required, but only "
+                    + cells.Count + " configured cells are available.");
+                ShowPlayerGuardPunishmentChoices(accusation);
+                return;
+            }
         }
 
         bool allReleased = accusation.targets.All(accused =>
@@ -604,7 +621,7 @@ public sealed partial class Plugin
                         accused,
                         accusation.law,
                         fineAmount,
-                        forcedByInsufficientFunds: false);
+                        cells.Dequeue());
                     break;
                 case PlayerGuardOutcome.Release:
                     RecordNpcRelease(accused, accusation.law);
@@ -612,8 +629,9 @@ public sealed partial class Plugin
             }
         }
 
-        activePlayerGuardAccusation = null;
-        SaveDatabase();
+        ResetPlayerGuardCase();
+        if (requiredCells > 0)
+            SaveDatabase();
         if (allReleased)
         {
             NeuralNPC speaker = NeuralNPC.currentActiveDialogNeuralNPC
@@ -629,23 +647,13 @@ public sealed partial class Plugin
         DialogBox.Instance.EndDialog();
     }
 
-    private int GetAvailablePlayerGuardJailCellCount()
+    private static void ApplyNpcFine(NeuralNPC target, string law, int fineAmount)
     {
-        if (currentSave == null)
-            return 0;
-        return currentSave.jailCells.Count(cell =>
-            IsCellConfigured(cell, out _)
-            && !IsCellOccupied(cell));
-    }
-
-    private bool ApplyNpcFine(
-        NeuralNPC target,
-        string law,
-        int fineAmount)
-    {
+        // NPC fines are paid immediately, even for characters without an inventory.
         WorldInventory inventory = target.GetComponent<WorldInventory>();
-        if (inventory != null)
-            inventory.inventory.gold -= fineAmount;
+        if (inventory != null && inventory.inventory != null)
+            inventory.inventory.gold = inventory.inventory.gold <= fineAmount
+                ? 0 : inventory.inventory.gold - fineAmount;
         AnimationHelper.Instance.SpawnFloatingGoldText(
             -fineAmount,
             target.transform);
@@ -656,32 +664,11 @@ public sealed partial class Plugin
             target,
             "was fined " + fineAmount + " gold",
             law);
-        return true;
     }
 
-    private bool ApplyNpcJail(
-        NeuralNPC target,
-        string law,
-        int fineAmount,
-        bool forcedByInsufficientFunds)
+    private void ApplyNpcJail(
+        NeuralNPC target, string law, int fineAmount, JailCellSave cell)
     {
-        if (currentSave == null || WorldInfoManager.Instance == null)
-            return false;
-        if (currentSave.npcSentences.Any(sentence => string.Equals(
-                sentence.npcKey,
-                GetNpcKey(target),
-                StringComparison.OrdinalIgnoreCase)))
-        {
-            return false;
-        }
-        if (!TryGetAvailableJailCell(
-                out JailCellSave cell,
-                out string reason))
-        {
-            UpperNotificationUI.Instance.OneOff(reason);
-            return false;
-        }
-
         int sentenceHours = GetSentenceHours(fineAmount);
         NpcSentenceSave sentence = new()
         {
@@ -693,31 +680,22 @@ public sealed partial class Plugin
             releaseTurn = WorldInfoManager.Instance.TotalTurnCount
                 + sentenceHours * WorldInfoManager.HOUR_TURN_LENGTH
         };
-        currentSave.npcSentences.Add(sentence);
+        currentSave!.npcSentences.Add(sentence);
         cell.pendingReleaseDoorKeys.Clear();
-        EnsureNpcJailRoutine(sentence);
+        EnsureNpcJailRoutine(sentence, target);
         CloseAndLockCellDoors(cell);
 
         UpperNotificationUI.Instance.OneOff(
             target.GetFinalName()
-            + (forcedByInsufficientFunds
-                ? " could not afford the fine and was arrested for "
-                : " was jailed for ")
-            + sentenceHours + " game hours in " + cell.name + ".");
+            + " was jailed for " + sentenceHours + " game hours in " + cell.name + ".");
         target.AddThingThatHappened(
-            Player.Instance.playerName
-            + (forcedByInsufficientFunds
-                ? " jailed " + target.GetFinalName() + " after "
-                    + target.GetFinalName() + " could not afford a "
-                    + fineAmount + " gold fine"
-                : " sentenced " + target.GetFinalName())
+            Player.Instance.playerName + " sentenced " + target.GetFinalName()
             + " to " + sentenceHours + " game hours in jail for breaking "
             + "the law: " + law + ".");
         PublishNpcJusticeOutcome(
             target,
             "was jailed for " + sentenceHours + " game hours",
             law);
-        return true;
     }
 
     private static void RecordNpcRelease(NeuralNPC target, string law)
@@ -733,34 +711,101 @@ public sealed partial class Plugin
         PlayerGuardAccusation accusation)
     {
         NeuralNPC? speaker = NeuralNPC.currentActiveDialogNeuralNPC;
-        return PlayerIsGuard
-            && DialogBox.Instance != null
+        return ReferenceEquals(activePlayerGuardAccusation, accusation)
+            && PlayerIsGuard
+            && DialogBox.Instance != null && !DialogBox.Instance.endDialogQueued
             && DialogBox.Instance.isOpen
             && speaker != null
             && accusation.participants.Contains(speaker);
+    }
+
+    internal void OnTalkRestored(DialogBox dialog)
+    {
+        var accusation = activePlayerGuardAccusation;
+        if (accusation?.responseDisplayed != true || accusation.responseReady == null)
+            return;
+        accusation.responseDisplayed = false;
+        // The game's no-function path can restore Talk before text animation
+        // finishes. Wait on this live dialog, never the BepInEx startup object.
+        if (dialog.isAnimatingText)
+            dialog.StartCoroutine(WaitForResponseText(dialog, accusation));
+        else
+            FinishResponse(accusation);
+    }
+
+    private System.Collections.IEnumerator WaitForResponseText(
+        DialogBox dialog, PlayerGuardAccusation accusation)
+    {
+        while (dialog.isAnimatingText && IsPlayerGuardAccusationConversationActive(accusation))
+            yield return null;
+        FinishResponse(accusation);
+    }
+
+    private void FinishResponse(PlayerGuardAccusation accusation)
+    {
+        if (!ReferenceEquals(activePlayerGuardAccusation, accusation))
+            return;
+        if (!IsPlayerGuardAccusationConversationActive(accusation))
+        {
+            ResetPlayerGuardCase();
+            return;
+        }
+        accusation.responseReady?.TrySetResult(true);
+        accusation.responseReady = null;
     }
 
     internal void ApplyPendingPlayerGuardLeaveLock(DialogBox dialog)
     {
         if (activePlayerGuardAccusation == null || dialog == null)
             return;
-        foreach (Button button in dialog.GetComponentsInChildren<Button>(true))
+        var layout = ButtonLayoutField?.GetValue(dialog) as LayoutGroup;
+        if (layout == null)
+            return;
+
+        // Unity destroys old buttons at frame end. The last Leave is the live one.
+        for (int i = layout.transform.childCount - 1; i >= 0; i--)
         {
-            TextMeshProUGUI? label =
-                button.GetComponentInChildren<TextMeshProUGUI>(true);
-            if (label == null
-                || !string.Equals(
-                    label.text,
-                    "Leave",
-                    StringComparison.OrdinalIgnoreCase))
-            {
+            Transform child = layout.transform.GetChild(i);
+            var label = child.GetComponentInChildren<TextMeshProUGUI>(true);
+            if (label == null || !string.Equals(label.text, "Leave", StringComparison.OrdinalIgnoreCase))
                 continue;
+            var button = child.GetComponent<Button>();
+            if (button == null)
+                continue;
+            if (lockedLeaveButton != button)
+            {
+                originalLeaveState = button.interactable;
+                originalLeaveColor = label.color;
+                lockedLeaveButton = button;
+                lockedLeaveLabel = label;
             }
             button.interactable = false;
             Color color = label.color;
             color.a = 0.5f;
             label.color = color;
+            break;
         }
+    }
+
+    private void ResetPlayerGuardCase()
+    {
+        playerGuardTargetSelectionActive = false;
+        activePlayerGuardLawTargets = null;
+        activePlayerGuardAccusation?.responseReady?.TrySetResult(false);
+        activePlayerGuardAccusation = null;
+        if (lockedLeaveButton != null)
+            lockedLeaveButton.interactable = originalLeaveState;
+        if (lockedLeaveLabel != null)
+            lockedLeaveLabel.color = originalLeaveColor;
+        lockedLeaveButton = null;
+        lockedLeaveLabel = null;
+    }
+
+    internal void OnDialogEnding()
+    {
+        sessionVersion++;
+        CompleteJusticePrompt();
+        ResetPlayerGuardCase();
     }
 
     private static string FormatNpcNames(IEnumerable<NeuralNPC> npcs) =>
@@ -771,22 +816,18 @@ public sealed partial class Plugin
 
     internal void ClearPlayerGuardLawEntry(NeuralNPC target)
     {
-        playerGuardTargetSelectionActive = false;
-        activePlayerGuardLawTargets = null;
-        if (activePlayerGuardAccusation?.participants.Contains(target) == true)
-            activePlayerGuardAccusation = null;
+        if (activePlayerGuardAccusation?.participants.Contains(target) == true
+            || activePlayerGuardLawTargets?.Contains(target) == true)
+            ResetPlayerGuardCase();
+        if (activeJusticeGuard == target)
+            CompleteJusticePrompt();
+        if (pendingGuardIncidents.Count != 0 && !IsManagedGuardResponse(target)
+            && !HasSuspendedGuardResponse(target.GetComponent<NPCRoutineExecutor>()))
+            pendingGuardIncidents.Remove(GetNpcKey(target));
     }
 
-    private void EnsureNpcJailRoutine(NpcSentenceSave sentence)
+    private void EnsureNpcJailRoutine(NpcSentenceSave sentence, NeuralNPC npc)
     {
-        if (currentSave == null || WorldInfoManager.Instance == null)
-            return;
-
-        NeuralNPC? npc = GetLoadedNpcs().FirstOrDefault(candidate =>
-            string.Equals(
-                GetNpcKey(candidate),
-                sentence.npcKey,
-                StringComparison.OrdinalIgnoreCase));
         JailCellSave? cell = GetCell(sentence.cellId);
         if (npc == null || cell == null || !cell.hasDestination)
             return;
@@ -795,6 +836,16 @@ public sealed partial class Plugin
         if (executor == null)
             return;
 
+        Vector2Int destination = new(cell.destinationX, cell.destinationY);
+        if (npc.transform.GetVector2IntPosition() != destination)
+        {
+            if (!Turfs.IsValidTurf(destination) || TurfCollider.HasImpassableCollider(destination))
+                return;
+            EntityMover mover = npc.GetComponent<EntityMover>();
+            if (mover == null)
+                return;
+            mover.Teleport(destination);
+        }
         string activity = NpcJailActivityPrefix + cell.id;
         if (executor.currentRoutine != null
             && string.Equals(
@@ -809,7 +860,6 @@ public sealed partial class Plugin
             1,
             sentence.releaseTurn
                 - WorldInfoManager.Instance.TotalTurnCount);
-        Vector2Int destination = new(cell.destinationX, cell.destinationY);
         executor.preOverrideRoutines.Clear();
         executor.StartNPCRoutine(new NPCRoutine(
             "being held in " + cell.name,
@@ -822,7 +872,6 @@ public sealed partial class Plugin
             "serving a jail sentence",
             destination,
             new RoutineArgument_EndOverrideIf_AfterTurns(remainingTurns)));
-        npc.GetComponent<EntityMover>().Teleport(destination);
         Log.LogInfo(
             "Halted existing routines on jailed NPC "
             + npc.GetFinalName() + ".");
@@ -832,31 +881,47 @@ public sealed partial class Plugin
         NPCRoutineExecutor executor,
         NPCRoutine npcRoutine)
     {
-        RefreshSaveIdentity();
-        if (currentSave == null
-            || executor == null
-            || executor.neuralNPC == null
-            || npcRoutine == null
-            || npcRoutine.activity.StartsWith(
-                NpcJailActivityPrefix,
-                StringComparison.Ordinal))
-        {
+        if (SerializationManager.loadingSave || executor == null || executor.neuralNPC == null
+            || npcRoutine == null || IsJailRoutine(npcRoutine))
             return false;
-        }
+        if (npcRoutine.GetRoutineArgument<RoutineArgument_GuardResponse>() != null
+            && HasSuspendedGuardResponse(executor))
+            return true;
+        return IsNpcJailed(executor.neuralNPC);
+    }
 
-        string npcKey = GetNpcKey(executor.neuralNPC);
-        return currentSave.npcSentences.Any(sentence => string.Equals(
-            sentence.npcKey,
-            npcKey,
-            StringComparison.OrdinalIgnoreCase));
+    internal static bool IsJailRoutine(NPCRoutine? routine) =>
+        routine?.activity?.StartsWith(NpcJailActivityPrefix, StringComparison.Ordinal) == true;
+
+    private bool IsNpcJailed(NeuralNPC npc) =>
+        FindNpcSentence(npc) is NpcSentenceSave sentence && WorldInfoManager.Instance != null
+        && sentence.releaseTurn > WorldInfoManager.Instance.TotalTurnCount;
+
+    internal bool ProcessJailTurn(NPCRoutineExecutor executor)
+    {
+        if (!IsJailRoutine(executor.currentRoutine))
+            return true;
+        // The native emergency reset teleports even stationary prisoners after
+        // 3120 turns. Only world time should advance our own holding routine.
+        if (currentSave != null && !SerializationManager.loadingSave
+            && executor.neuralNPC != null && FindNpcSentence(executor.neuralNPC) == null)
+            RestoreNpcSchedule(executor, executor.currentRoutine);
+        return false;
+    }
+
+    private static void RestoreNpcSchedule(NPCRoutineExecutor executor, NPCRoutine routine)
+    {
+        if (executor.preOverrideRoutines.Count != 0)
+            executor.StopOverrideRoutine(routine);
+        else
+            executor.CheckRoutine(WorldInfoManager.Instance.GetCurrentHourOfDay(), false);
     }
 
     internal IReadOnlyList<NeuralNPC> GetPlayerGuardEarlyReleaseCandidates(
         NeuralNPC fallback)
     {
-        RefreshSaveIdentity();
-        if (!PlayerIsGuard
-            || currentSave == null
+        if (!CanPlayerGuardActOn(fallback)
+            || currentSave == null || currentSave.npcSentences.Count == 0
             || DialogBox.Instance?.isOpen != true
             || HasPendingPlayerGuardAccusation
             || IsPlayerGuardSetupActive)
@@ -888,7 +953,9 @@ public sealed partial class Plugin
         }
 
         string cellName = GetCell(sentence.cellId)?.name ?? "jail";
-        ReleaseNpcPrisoner(sentence, releasedEarlyByPlayerGuard: true);
+        ReleaseNpcPrisoner(sentence, target, releasedEarlyByPlayerGuard: true);
+        ApplyPendingDoorReleases();
+        SaveDatabase();
         UpperNotificationUI.Instance?.OneOff(
             target.GetFinalName() + " was released early from "
             + cellName + ".");
@@ -902,40 +969,32 @@ public sealed partial class Plugin
 
     private NpcSentenceSave? FindNpcSentence(NeuralNPC npc)
     {
-        if (currentSave == null)
+        if (currentSave == null || currentSave.npcSentences.Count == 0)
             return null;
-
         string npcKey = GetNpcKey(npc);
-        return currentSave.npcSentences.FirstOrDefault(sentence =>
-            string.Equals(
-                sentence.npcKey,
-                npcKey,
-                StringComparison.OrdinalIgnoreCase));
+        foreach (NpcSentenceSave sentence in currentSave.npcSentences)
+            if (string.Equals(sentence.npcKey, npcKey, StringComparison.OrdinalIgnoreCase))
+                return sentence;
+        return null;
     }
 
     private void ReleaseNpcPrisoner(
-        NpcSentenceSave sentence,
+        NpcSentenceSave sentence, NeuralNPC? npc,
         bool releasedEarlyByPlayerGuard = false)
     {
-        if (currentSave == null)
+        if (currentSave == null || !currentSave.npcSentences.Remove(sentence))
             return;
-
         JailCellSave? cell = GetCell(sentence.cellId);
-        NeuralNPC? npc = GetLoadedNpcs().FirstOrDefault(candidate =>
-            string.Equals(
-                GetNpcKey(candidate),
-                sentence.npcKey,
-                StringComparison.OrdinalIgnoreCase));
+        if (cell != null)
+            AddPendingDoorReleases(cell);
         if (npc != null)
         {
             NPCRoutineExecutor executor = npc.GetComponent<NPCRoutineExecutor>();
             NPCRoutine? jailRoutine = executor?
                 .GetCurrentAndPreOverrideRoutines()
-                .FirstOrDefault(routine => routine.activity.StartsWith(
-                    NpcJailActivityPrefix,
-                    StringComparison.Ordinal));
+                .FirstOrDefault(IsJailRoutine);
             if (executor != null && jailRoutine != null)
-                executor.StopOverrideRoutine(jailRoutine);
+                RestoreNpcSchedule(executor, jailRoutine);
             if (releasedEarlyByPlayerGuard)
             {
                 npc.AddThingThatHappened(
@@ -953,12 +1012,6 @@ public sealed partial class Plugin
                     + " jail sentence and was released.");
             }
         }
-
-        currentSave.npcSentences.Remove(sentence);
-        if (cell != null)
-            AddPendingDoorReleases(cell);
-        ApplyPendingDoorReleases();
-        SaveDatabase();
     }
 
     private void PublishPlayerJusticeOutcome(
@@ -1000,7 +1053,8 @@ public sealed partial class Plugin
 
     internal bool IsJusticeDialogRumorSuppressed(NeuralNPC npc)
     {
-        return suppressedDialogRumorKeys.Contains(GetNpcKey(npc));
+        return suppressedDialogRumorKeys.Count != 0
+            && suppressedDialogRumorKeys.Contains(GetNpcKey(npc));
     }
 
     internal void ClearJusticeDialogRumorSuppression(NeuralNPC npc)

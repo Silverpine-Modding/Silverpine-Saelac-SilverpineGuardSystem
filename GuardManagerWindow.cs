@@ -3,6 +3,7 @@
 using Silverpine.ModdingTools;
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using TMPro;
 using UnityEngine;
@@ -39,6 +40,10 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
     private static GuardManagerWindow? current;
     private GameObject canvasRoot = null!;
     private RectTransform panelRect = null!;
+    private RectTransform canvasRect = null!;
+    private readonly List<(NeuralNPC npc, string name, Button button)> rosterRows = new();
+    private Button? emptyRoster;
+    private bool cancelWorldSelection;
     private InventoryUI inventory = null!;
     private Button buttonTemplate = null!;
     private bool open;
@@ -70,10 +75,18 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
             overlay.Panel.AddComponent<GuardManagerWindow>();
         current = window;
         window.canvasRoot = overlay.Root;
+        window.canvasRect = overlay.Root.GetComponent<RectTransform>();
         window.panelRect = overlay.Panel.GetComponent<RectTransform>();
         window.inventory = inventory;
         window.buttonTemplate = ModUi.GetInventoryButtonTemplate(inventory);
         window.AttachSession(session);
+        session.EscapeHandler = () =>
+        {
+            if (!window.selectingWorld)
+                return false;
+            window.cancelWorldSelection = true;
+            return true;
+        };
         window.open = true;
         Canvas.ForceUpdateCanvases();
         window.ResizePanel();
@@ -86,19 +99,13 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
             current.Close();
     }
 
-    private void Update()
-    {
-        ResizePanel();
-        if (open && !selectingWorld && Input.GetKeyDown(KeyCode.Escape))
-            Close();
-    }
+    private void Update() => ResizePanel();
 
     private void ResizePanel()
     {
         if (canvasRoot == null || panelRect == null)
             return;
 
-        RectTransform canvasRect = canvasRoot.GetComponent<RectTransform>();
         Vector2 canvasSize = canvasRect.rect.size;
         if (canvasSize.x <= 0f || canvasSize.y <= 0f)
             return;
@@ -136,10 +143,20 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
     private void BuildMainManager()
     {
         AddTitle("Guard & Jail Manager", 68f, 38f);
-        AddStatus();
-        int loadedNpcCount = Plugin.Instance.GetLoadedNpcs().Count;
-        int guardCount = Plugin.Instance.GetLoadedNpcs()
-            .Count(Plugin.Instance.IsConfiguredGuard);
+        int loadedNpcCount = 0;
+        int guardCount = 0;
+        if (NeuralNPC.neuralNPCs != null)
+        {
+            foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
+            {
+                if (npc == null)
+                    continue;
+                loadedNpcCount++;
+                if (Plugin.Instance.IsConfiguredGuard(npc))
+                    guardCount++;
+            }
+        }
+        AddStatus(guardCount);
         AddButton(
             "Manage NPC Guards...  (" + guardCount + " guards / "
             + loadedNpcCount + " loaded NPCs)",
@@ -212,13 +229,18 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
                 Rebuild();
             },
             preferredHeight: 58f);
+        foreach (NeuralNPC npc in Plugin.Instance.GetLoadedNpcs())
+            AddGuardRosterButton(npc);
+        emptyRoster = AddButton(guardListContent!,
+            rosterRows.Count == 0 ? "No NeuralNPCs are currently loaded"
+                : "No NPCs match the current search and filter",
+            () => { }, preferredHeight: 56f);
+        emptyRoster.interactable = false;
         PopulateGuardList(preserveScroll: false);
     }
 
-    private void AddStatus()
+    private void AddStatus(int loadedGuards)
     {
-        int loadedGuards = Plugin.Instance.GetLoadedNpcs()
-            .Count(Plugin.Instance.IsConfiguredGuard);
         string cell = Plugin.Instance.TryGetJailCell(out Vector2Int position)
             ? position.x + ", " + position.y
             : "not selected";
@@ -504,79 +526,54 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
         float scrollPosition = preserveScroll && guardListScroll != null
             ? guardListScroll.verticalNormalizedPosition
             : 1f;
-        foreach (Transform child in guardListContent
-                     .Cast<Transform>()
-                     .ToArray())
-        {
-            child.gameObject.SetActive(false);
-            Destroy(child.gameObject);
-        }
-
-        var allNpcs = Plugin.Instance.GetLoadedNpcs();
         string search = guardSearch.Trim();
-        var visibleNpcs = allNpcs.Where(npc =>
+        int visible = 0;
+        int loaded = 0;
+        int guards = 0;
+        foreach (var row in rosterRows)
         {
-            bool guard = Plugin.Instance.IsConfiguredGuard(npc);
-            bool passesFilter = guardRosterFilter switch
+            bool show = false;
+            if (row.npc != null)
             {
-                GuardRosterFilter.Guards => guard,
-                GuardRosterFilter.Civilians => !guard,
-                _ => true
-            };
-            return passesFilter
-                && (search.Length == 0
-                    || npc.GetFinalName().IndexOf(
-                        search,
-                        StringComparison.OrdinalIgnoreCase) >= 0);
-        }).ToList();
-
-        foreach (NeuralNPC npc in visibleNpcs)
-            AddGuardRosterButton(npc);
-
-        int entryCount = visibleNpcs.Count;
-        if (entryCount == 0)
-        {
-            Button empty = AddButton(
-                guardListContent,
-                allNpcs.Count == 0
-                    ? "No NeuralNPCs are currently loaded"
-                    : "No NPCs match the current search and filter",
-                () => { },
-                preferredHeight: 56f);
-            empty.interactable = false;
-            entryCount = 1;
+                loaded++;
+                bool guard = Plugin.Instance.IsConfiguredGuard(row.npc);
+                if (guard)
+                    guards++;
+                show = (guardRosterFilter == GuardRosterFilter.All
+                        || (guardRosterFilter == GuardRosterFilter.Guards) == guard)
+                    && row.name.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            if (show)
+                visible++;
+            if (row.button.gameObject.activeSelf != show)
+                row.button.gameObject.SetActive(show);
         }
 
-        guardGrid.SetEntryCount(entryCount);
-        UpdateGuardRosterLabels(visibleNpcs.Count, allNpcs.Count);
-        Canvas.ForceUpdateCanvases();
-        guardGrid.RefreshLayout();
+        if (emptyRoster != null)
+            emptyRoster.gameObject.SetActive(visible == 0);
+        guardGrid.SetEntryCount(Math.Max(1, visible));
+        UpdateGuardRosterLabels(visible, loaded, guards);
         if (guardListScroll != null)
+        {
+            guardListScroll.StopMovement();
             guardListScroll.verticalNormalizedPosition = scrollPosition;
+        }
     }
 
     private void AddGuardRosterButton(NeuralNPC npc)
     {
-        NeuralNPC captured = npc;
         Button? row = null;
-        row = AddButton(
-            guardListContent!,
-            GetGuardRosterLabel(captured),
-            () =>
+        row = AddButton(guardListContent!, GetGuardRosterLabel(npc), () =>
+        {
+            if (npc != null && row != null)
             {
-                Plugin.Instance.ToggleGuard(captured);
-                if (guardRosterFilter == GuardRosterFilter.All && row != null)
-                {
-                    ConfigureGuardRosterButton(row, captured);
-                    UpdateGuardRosterLabels();
-                }
-                else
-                {
-                    PopulateGuardList(preserveScroll: true);
-                }
-            },
-            preferredHeight: 56f);
-        ConfigureGuardRosterButton(row, captured);
+                Plugin.Instance.ToggleGuard(npc);
+                ConfigureGuardRosterButton(row, npc);
+            }
+            PopulateGuardList(preserveScroll: true);
+        }, preferredHeight: 56f);
+        ConfigureGuardRosterButton(row, npc);
+        rosterRows.Add((npc, npc.GetFinalName(), row));
     }
 
     private static string GetGuardRosterLabel(NeuralNPC npc) =>
@@ -611,34 +608,8 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
         PopulateGuardList(preserveScroll: false);
     }
 
-    private void UpdateGuardRosterLabels(
-        int visibleCount = -1,
-        int totalCount = -1)
+    private void UpdateGuardRosterLabels(int visibleCount, int totalCount, int guardCount)
     {
-        var allNpcs = Plugin.Instance.GetLoadedNpcs();
-        if (totalCount < 0)
-            totalCount = allNpcs.Count;
-        if (visibleCount < 0)
-        {
-            string search = guardSearch.Trim();
-            visibleCount = allNpcs.Count(npc =>
-            {
-                bool guard = Plugin.Instance.IsConfiguredGuard(npc);
-                bool passesFilter = guardRosterFilter switch
-                {
-                    GuardRosterFilter.Guards => guard,
-                    GuardRosterFilter.Civilians => !guard,
-                    _ => true
-                };
-                return passesFilter
-                    && (search.Length == 0
-                        || npc.GetFinalName().IndexOf(
-                            search,
-                            StringComparison.OrdinalIgnoreCase) >= 0);
-            });
-        }
-
-        int guardCount = allNpcs.Count(Plugin.Instance.IsConfiguredGuard);
         if (guardRosterStatus != null)
         {
             guardRosterStatus.text = "Showing " + visibleCount + " of "
@@ -740,20 +711,38 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
     private IEnumerator SelectWorldCoroutine(WorldSelectionMode mode)
     {
         selectingWorld = true;
+        cancelWorldSelection = false;
         CanvasGroup group = canvasRoot.GetComponent<CanvasGroup>()
             ?? canvasRoot.AddComponent<CanvasGroup>();
         group.alpha = 0f;
         group.interactable = false;
         group.blocksRaycasts = false;
 
-        bool modToolsWorldInput = InventoryModTools.BeginWorldInput();
-        if (!modToolsWorldInput
-            && PauseMenuManager.Instance != null
-            && PauseMenuManager.Instance.open)
+        bool modToolsWorldInput = false;
+        bool restorePause = false;
+        try
         {
-            PauseMenuManager.Instance.Close();
-        }
+            modToolsWorldInput = InventoryModTools.BeginWorldInput();
+            if (!modToolsWorldInput && PauseMenuManager.Instance != null
+                && PauseMenuManager.Instance.open)
+            {
+                restorePause = true;
+                PauseMenuManager.Instance.Close();
+            }
 
+            IEnumerator selection = PickWorldTarget(mode);
+            while (selection.MoveNext())
+                yield return selection.Current;
+        }
+        finally
+        {
+            if (open && group != null)
+                RestoreAfterWorldSelection(group, modToolsWorldInput, restorePause);
+        }
+    }
+
+    private IEnumerator PickWorldTarget(WorldSelectionMode mode)
+    {
         UpperNotificationUI.Instance.OneOff(
             mode == WorldSelectionMode.JailDoor
                 ? "Click a loaded door to connect or disconnect it from "
@@ -769,10 +758,9 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
 
         while (open)
         {
-            if (Input.GetKeyDown(KeyCode.Escape))
+            if (cancelWorldSelection || Input.GetKeyDown(KeyCode.Escape))
             {
                 UpperNotificationUI.Instance.OneOff("World selection cancelled.");
-                RestoreAfterWorldSelection(group, modToolsWorldInput);
                 yield break;
             }
 
@@ -787,7 +775,6 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
             {
                 UpperNotificationUI.Instance.OneOff(
                     "No active world camera was found.");
-                RestoreAfterWorldSelection(group, modToolsWorldInput);
                 yield break;
             }
 
@@ -830,13 +817,9 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
                     continue;
                 }
 
-                Plugin.Instance.SetJailCell(tile);
-                UpperNotificationUI.Instance.OneOff(
-                    Plugin.Instance.SelectedJailCellLabel
-                    + " destination set to " + tile.x + ", " + tile.y + ".");
+                UpperNotificationUI.Instance.OneOff(Plugin.Instance.SetJailCell(tile));
             }
 
-            RestoreAfterWorldSelection(group, modToolsWorldInput);
             Rebuild();
             yield break;
         }
@@ -858,18 +841,20 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
 
     private void RestoreAfterWorldSelection(
         CanvasGroup group,
-        bool modToolsWorldInput)
+        bool modToolsWorldInput, bool restorePause)
     {
         if (modToolsWorldInput)
         {
             InventoryModTools.EndWorldInput();
         }
-        else if (PauseMenuManager.Instance != null
+        else if (restorePause && PauseMenuManager.Instance != null
             && !PauseMenuManager.Instance.open)
         {
             PauseMenuManager.Instance.Toggle();
         }
 
+        if (group == null)
+            return;
         group.alpha = 1f;
         group.interactable = true;
         group.blocksRaycasts = true;
@@ -878,6 +863,8 @@ internal sealed class GuardManagerWindow : ModToolBehaviour
 
     private void Rebuild()
     {
+        rosterRows.Clear();
+        emptyRoster = null;
         foreach (Transform child in transform.Cast<Transform>().ToArray())
         {
             child.gameObject.SetActive(false);
@@ -935,6 +922,8 @@ internal sealed class ResponsiveGuardGrid : MonoBehaviour
 
     internal void SetEntryCount(int value)
     {
+        if (entryCount == value)
+            return;
         entryCount = Mathf.Max(0, value);
         RefreshLayout();
     }

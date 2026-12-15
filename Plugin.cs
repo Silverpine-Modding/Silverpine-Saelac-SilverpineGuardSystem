@@ -24,12 +24,16 @@ public sealed partial class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "renegadex.silverpine.guardsystem";
     public const string PluginName = "Silverpine Guard System";
-    public const string PluginVersion = "1.3.5";
+    public const string PluginVersion = "1.3.6";
 
+    private static readonly FieldInfo ForbiddenFunctionsField =
+        AccessTools.Field(typeof(NeuralNPC), "forbiddenNPCFunctions");
     private static readonly FieldInfo RunIdField =
         AccessTools.Field(typeof(SaveUI), "runID");
     private static readonly FieldInfo StaticIdField =
         AccessTools.Field(typeof(StaticIdentifier), "id");
+    private static readonly MethodInfo DoorCanCloseMethod =
+        AccessTools.Method(typeof(Door), "CanBeClosed");
     private static readonly MethodInfo DoorCloseMethod =
         AccessTools.Method(typeof(Door), "Close");
     private static readonly MethodInfo DoorOpenMethod =
@@ -45,7 +49,12 @@ public sealed partial class Plugin : BaseUnityPlugin
     private float nextMaintenanceTime;
     private TaskCompletionSource<bool>? activeJusticePrompt;
     private NeuralNPC? activeJusticeGuard;
-    private Task? fineOrJailOfferTask;
+    private int sessionVersion;
+    private int markedRosterCount = -1;
+    private bool databaseWriteBlocked;
+    private bool databaseDirty;
+    private float nextDatabaseRetry;
+    private readonly Dictionary<string, NeuralNPC> rosterByKey = new(StringComparer.OrdinalIgnoreCase);
     private int activePromptFineAmount = 100;
     private readonly Dictionary<string, GuardIncident> pendingGuardIncidents =
         new(StringComparer.OrdinalIgnoreCase);
@@ -81,23 +90,39 @@ public sealed partial class Plugin : BaseUnityPlugin
         Log.LogInfo("Registered Guard & Jail Manager in the ModTools inventory tab.");
     }
 
-    private void Update()
+    // Silverpine can destroy the BepInEx startup object on a menu transition.
+    // Keep the managed service alive through the game's live player instead.
+    internal void RunManagedUpdate()
     {
         if (Time.unscaledTime < nextMaintenanceTime)
             return;
 
         nextMaintenanceTime = Time.unscaledTime + 0.5f;
         RefreshSaveIdentity();
-        ApplyGuardMarkers();
+        if (currentSave == null)
+            return;
+
+        if (markedRosterCount != NeuralNPC.neuralNPCs?.Count)
+            ApplyGuardMarkers();
         MaintainSentence();
+        if (databaseDirty && Time.unscaledTime >= nextDatabaseRetry)
+            WriteDatabase();
+    }
+
+    internal void InvalidateRoster()
+    {
+        markedRosterCount = -1;
+        indexedRosterCount = -1;
+        rosterByKey.Clear();
+        lastSentenceTurn = -1;
     }
 
     private void OnApplicationQuit()
     {
         CompleteJusticePrompt();
         GuardManagerWindow.CloseCurrent();
-        if (database.saves.Count > 0)
-            SaveDatabase();
+        if (databaseDirty)
+            WriteDatabase();
     }
 
     private static void HandleFinishedLoadingSave()
@@ -105,58 +130,45 @@ public sealed partial class Plugin : BaseUnityPlugin
         if (ReferenceEquals(Instance, null))
             return;
 
-        if (ActionQueue.Instance != null)
-        {
-            ActionQueue.Instance.DoAfterXFrames(3, () =>
-            {
-                Instance.RefreshSaveIdentity(force: true);
-                Instance.ApplyGuardMarkers();
-                Instance.MaintainSentence();
-            });
-        }
-        else
-        {
-            Instance.RefreshSaveIdentity(force: true);
-        }
+        Instance.RefreshSaveIdentity(force: true);
+        Instance.nextMaintenanceTime = 0;
+    }
+
+    private void ResetSession()
+    {
+        retryDoorClose = false;
+        sessionVersion++;
+        CompleteJusticePrompt();
+        ResetPlayerGuardCase();
+        pendingGuardIncidents.Clear();
+        suppressedDialogRumorKeys.Clear();
+        playerGuardOpenedJailDoorKeys.Clear();
+        InvalidateRoster();
+        InvalidateDoors();
+        currentSave = null;
+        currentRunId = "";
     }
 
     internal void RefreshSaveIdentity(bool force = false)
     {
-        if (MainMenuUI.Instance == null || MainMenuUI.Instance.IsOpen())
-        {
-            currentRunId = "";
-            currentSave = null;
+        string? runId = !SerializationManager.loadingSave
+            && MainMenuUI.Instance != null && !MainMenuUI.Instance.IsOpen()
+            && SaveUI.Instance != null
+                ? RunIdField?.GetValue(SaveUI.Instance) as string
+                : null;
+        if (!force && currentSave != null && runId == currentRunId)
             return;
-        }
 
-        if (SaveUI.Instance == null || RunIdField == null)
-        {
-            currentRunId = "";
-            currentSave = null;
-            return;
-        }
-
-        string runId = RunIdField.GetValue(SaveUI.Instance) as string ?? "";
+        if (currentSave != null || force)
+            ResetSession();
         if (string.IsNullOrWhiteSpace(runId))
-        {
-            currentRunId = "";
-            currentSave = null;
-            return;
-        }
-
-        if (!force && runId == currentRunId && currentSave != null)
             return;
 
-        currentRunId = runId;
-        if (!database.saves.TryGetValue(runId, out GuardSave save))
-        {
-            save = GuardSave.CreateDefault();
-            database.saves[runId] = save;
-            SaveDatabase();
-        }
-
-        save.Normalize();
-        currentSave = save;
+        currentRunId = runId!;
+        // A temporary run ID can exist before a game has actually started.
+        // Register a new run in guards.json only on its first real change.
+        currentSave = database.saves.TryGetValue(currentRunId, out GuardSave save)
+            ? save : GuardSave.CreateDefault();
     }
 
     internal IReadOnlyList<NeuralNPC> GetLoadedNpcs()
@@ -198,30 +210,46 @@ public sealed partial class Plugin : BaseUnityPlugin
         SaveDatabase();
     }
 
+    private int indexedRosterCount = -1;
+
+    private void IndexRoster()
+    {
+        rosterByKey.Clear();
+        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
+            if (npc != null)
+                rosterByKey[GetNpcKey(npc)] = npc;
+        indexedRosterCount = NeuralNPC.neuralNPCs.Count;
+    }
+
     private void ApplyGuardMarkers()
     {
         if (currentSave == null || NeuralNPC.neuralNPCs == null)
             return;
 
-        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values.Where(n => n != null))
+        if (indexedRosterCount != NeuralNPC.neuralNPCs.Count)
+            IndexRoster();
+        foreach (NeuralNPC npc in NeuralNPC.neuralNPCs.Values)
         {
+            if (npc == null)
+                continue;
             EnsureExpandedCallGuardsFunction(npc);
             ApplyGuardMarker(npc);
         }
+        markedRosterCount = NeuralNPC.neuralNPCs.Count;
+        lastSentenceTurn = -1;
     }
 
     internal static void EnsureExpandedCallGuardsFunction(NeuralNPC npc)
     {
-        if (npc.npcFunctions.Any(function =>
-                function is ExpandedCallGuardsFunction))
-        {
-            return;
-        }
-
         int index = npc.npcFunctions.FindIndex(function =>
             function != null
             && function.GetType() == typeof(NPCFunction_CallGuards));
         if (index < 0)
+            return;
+
+        // GetActiveNPCFunctions checks the forbidden list by exact type.
+        if (ForbiddenFunctionsField?.GetValue(npc) is List<Type> forbidden
+            && forbidden.Contains(typeof(NPCFunction_CallGuards)))
             return;
 
         npc.npcFunctions[index] = new ExpandedCallGuardsFunction
@@ -262,6 +290,9 @@ public sealed partial class Plugin : BaseUnityPlugin
     {
         if (currentSave == null
             || DialogBox.Instance == null
+            || HasPendingPlayerGuardAccusation
+            || IsPlayerGuardSetupActive
+            || caller == null || caller.GetComponent<NPCRoutineExecutor>()?.currentRoutine == null
             || !DialogBox.Instance.IsEndDialogAllowed(caller))
         {
             return false;
@@ -274,40 +305,42 @@ public sealed partial class Plugin : BaseUnityPlugin
             return false;
         }
 
-        return GetRespondingGuards(caller).Count > 0;
+        foreach (NeuralNPC guard in GetRespondingGuards(caller))
+        {
+            NPCRoutineExecutor executor = guard.GetComponent<NPCRoutineExecutor>();
+            if (executor != null && executor.currentRoutine != null
+                && executor.currentRoutine.GetRoutineArgument<RoutineArgument_GuardResponse>() == null)
+                return true;
+        }
+        return false;
     }
 
-    private List<NeuralNPC> GetRespondingGuards(NeuralNPC caller)
+    private IEnumerable<NeuralNPC> GetRespondingGuards(NeuralNPC caller)
     {
-        if (NeuralNPC.neuralNPCs == null)
-            return new List<NeuralNPC>();
+        if (currentSave == null || NeuralNPC.neuralNPCs == null)
+            yield break;
+        if (indexedRosterCount != NeuralNPC.neuralNPCs.Count)
+            IndexRoster();
 
-        Vector2Int incident = Player.Instance != null
-            ? Player.Instance.transform.GetVector2IntPosition()
-            : caller.transform.GetVector2IntPosition();
-        return NeuralNPC.neuralNPCs.Values
-            .Where(npc => npc != null
-                && npc != caller
-                && npc.gameObject.activeInHierarchy
-                && IsConfiguredGuard(npc)
-                && npc.GetComponent<NPCRoutineExecutor>() != null)
-            .OrderBy(npc => ManhattanDistance(
-                npc.transform.GetVector2IntPosition(),
-                incident))
-            .ThenBy(
-                npc => npc.GetFinalName(),
-                StringComparer.OrdinalIgnoreCase)
-            .Take(1)
-            .ToList();
+        foreach (string key in currentSave.guardKeys)
+        {
+            if (rosterByKey.TryGetValue(key, out NeuralNPC npc) && npc != null
+                && npc != caller && npc.gameObject.activeInHierarchy && !IsNpcJailed(npc)
+                && !HasSuspendedGuardResponse(npc.GetComponent<NPCRoutineExecutor>()))
+                yield return npc;
+        }
     }
-
-    private static int ManhattanDistance(Vector2Int first, Vector2Int second) =>
-        Math.Abs(first.x - second.x) + Math.Abs(first.y - second.y);
 
     internal async Task InvokeCallGuards(NeuralNPC caller)
     {
         try
         {
+            if (!IsCallGuardAvailable(caller) || Player.Instance == null)
+                return;
+            int version = sessionVersion;
+            DialogBox dialog = DialogBox.Instance;
+            foreach (NeuralNPC participant in GetPlayerGuardConversationParticipants(caller))
+                SuppressJusticeDialogRumors(participant);
             string reason = await caller.AskQuestion(
                 "What is " + caller.GetFinalName() + " calling the guards on "
                 + Player.Instance.playerName + " for?",
@@ -317,6 +350,11 @@ public sealed partial class Plugin : BaseUnityPlugin
                 caller.GetFinalName() + " is calling the guards on "
                 + Player.Instance.playerName + " because "
                 + Player.Instance.playerName + " ");
+            RefreshSaveIdentity();
+            if (version != sessionVersion || dialog == null || dialog != DialogBox.Instance
+                || !dialog.isOpen || dialog.endDialogQueued || caller == null
+                || !IsConversationParticipant(caller) || !IsCallGuardAvailable(caller))
+                return;
             if (InferenceServerSetupHandler.Instance.apiMode)
             {
                 reason = APIModelHandler.EnforceSimpleTextGrammar(
@@ -324,42 +362,21 @@ public sealed partial class Plugin : BaseUnityPlugin
                     trimNewLine: true);
             }
 
-            reason = reason.Trim().TrimEnd('.');
-            List<NeuralNPC> guards = GetRespondingGuards(caller);
-            Log.LogInfo(
-                "Guard call from " + caller.GetFinalName()
-                + " dispatching closest loaded guard: "
-                + (guards.Count == 0
-                    ? "none"
-                    : string.Join(", ", guards.Select(
-                        guard => guard.GetFinalName()))));
-            foreach (NeuralNPC guard in guards)
+            reason = reason.Trim().TrimEnd('.').TrimEnd();
+            if (reason.Length == 0)
+                reason = "was accused of breaking the law";
+            Vector2Int incident = Player.Instance.transform.GetVector2IntPosition();
+            NeuralNPC? guard = ClosestResponder(caller, incident);
+            if (!TryDispatchGuard(caller, guard, reason, incident))
             {
-                pendingGuardIncidents[GetNpcKey(guard)] = new GuardIncident
-                {
-                    callerName = caller.GetFinalName(),
-                    reason = reason
-                };
-                string activity = "responding to " + caller.GetFinalName()
-                    + " calling the guards because " + Player.Instance.playerName
-                    + " " + reason;
-                guard.GetComponent<NPCRoutineExecutor>().StartOverrideRoutine(
-                    new NPCRoutine(
-                        "on " + guard.Pronouns.His() + " way " + activity,
-                        activity,
-                        activity,
-                        Player.Instance.transform.GetVector2IntPosition(),
-                        new RoutineArgument_GuardResponse()));
-                Log.LogInfo(
-                    "Started guard-response routing for "
-                    + guard.GetFinalName() + ".");
+                UpperNotificationUI.Instance?.OneOff("No guard could answer the call.");
+                return;
             }
 
             AnimationHelper.Instance.SpawnFloatingText(
                 "<color=\"red\">Called the guards!</color>",
                 caller.transform);
-            SuppressJusticeDialogRumors(caller);
-            DialogBox.Instance.QueueDialogEnd();
+            dialog.QueueDialogEnd();
         }
         catch (Exception exception)
         {
@@ -367,6 +384,16 @@ public sealed partial class Plugin : BaseUnityPlugin
             UpperNotificationUI.Instance?.OneOff(
                 "The guards could not answer the call.");
         }
+    }
+
+    private static bool HasSuspendedGuardResponse(NPCRoutineExecutor executor)
+    {
+        if (executor == null)
+            return false;
+        foreach (NPCRoutine routine in executor.preOverrideRoutines)
+            if (routine?.GetRoutineArgument<RoutineArgument_GuardResponse>() != null)
+                return true;
+        return false;
     }
 
     internal bool IsManagedGuardResponse(NeuralNPC? npc)
@@ -384,9 +411,9 @@ public sealed partial class Plugin : BaseUnityPlugin
     internal bool IsConfiguredGuardDialog(NeuralNPC? npc)
     {
         return npc != null
-            && IsConfiguredGuard(npc)
+            && IsManagedGuardResponse(npc)
             && DialogBox.Instance != null
-            && DialogBox.Instance.isOpen
+            && DialogBox.Instance.isOpen && !DialogBox.Instance.endDialogQueued
             && NeuralNPC.currentActiveDialogNeuralNPC == npc;
     }
 
@@ -464,24 +491,16 @@ public sealed partial class Plugin : BaseUnityPlugin
         SaveDatabase();
     }
 
-    internal int GetSentenceHours(int fineAmount)
-    {
-        if (!UsesFineBasedSentence)
-            return FixedSentenceHours;
+    internal int GetSentenceHours(int fineAmount) =>
+        currentSave?.SentenceHours(fineAmount) ?? 24;
 
-        return Math.Max(
-            1,
-            Mathf.CeilToInt(Math.Max(0, fineAmount) / (float)GoldPerJailHour));
-    }
-
-    internal void PayFine(NeuralNPC guard)
+    private void PayFine(NeuralNPC guard, TaskCompletionSource<bool> prompt)
     {
-        if (!IsConfiguredGuardDialog(guard) || Player.Instance == null)
+        if (activeJusticePrompt != prompt || activeJusticeGuard != guard
+            || !IsConfiguredGuardDialog(guard) || Player.Instance == null)
             return;
 
-        int amount = activeJusticePrompt != null
-            ? activePromptFineAmount
-            : FineAmount;
+        int amount = activePromptFineAmount;
         int availableGold = Player.Instance.worldInventory.inventory.gold;
         if (availableGold < amount)
         {
@@ -513,7 +532,6 @@ public sealed partial class Plugin : BaseUnityPlugin
             guard,
             "was fined " + amount + " gold");
         SuppressJusticeDialogRumors(guard);
-        StopOtherGuardResponses(guard);
         CompleteJusticePrompt();
         DialogBox.Instance.QueueDialogEnd();
     }
@@ -526,46 +544,46 @@ public sealed partial class Plugin : BaseUnityPlugin
         if (activeJusticePrompt != null)
             return activeJusticePrompt.Task;
 
-        fineOrJailOfferTask ??= CreateFineOrJailOffer(guard);
-        return fineOrJailOfferTask;
+        // Publish the promise before pricing. A fixed-price arrest can complete
+        // synchronously and must not leave a completed task cached for the next case.
+        var prompt = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        activeJusticeGuard = guard;
+        activeJusticePrompt = prompt;
+        _ = CreateFineOrJailOffer(guard, prompt);
+        return prompt.Task;
     }
 
-    private async Task CreateFineOrJailOffer(NeuralNPC guard)
+    private async Task CreateFineOrJailOffer(
+        NeuralNPC guard, TaskCompletionSource<bool> prompt)
     {
         try
         {
-            activePromptFineAmount = await DetermineFineAmount(guard);
-            if (!IsConfiguredGuardDialog(guard))
+            int amount = await DetermineFineAmount(guard);
+            if (activeJusticePrompt != prompt)
                 return;
-
-            activeJusticeGuard = guard;
-            activeJusticePrompt = new TaskCompletionSource<bool>();
-            int availableGold = Player.Instance.worldInventory.inventory.gold;
-            if (availableGold < activePromptFineAmount
-                && IsJailReady(out _))
+            if (!IsConfiguredGuardDialog(guard) || Player.Instance == null)
             {
-                Log.LogInfo(
-                    Player.Instance.playerName + " has " + availableGold
-                    + " gold and cannot afford the " + activePromptFineAmount
-                    + " gold fine; arresting the player.");
-                Task promptTask = activeJusticePrompt.Task;
-                AcceptJail(guard, forcedByInsufficientFunds: true);
-                await promptTask;
+                CompleteJusticePrompt();
                 return;
             }
 
-            Log.LogInfo(
-                "Intercepted automatic justice resolution from "
-                + guard.GetFinalName() + "; waiting for the player's "
-                + activePromptFineAmount + " gold fine or jail choice.");
-            ShowFineOrJailPrompt(guard);
-            await activeJusticePrompt.Task;
+            activePromptFineAmount = amount;
+            if (Player.Instance.worldInventory.inventory.gold < amount && IsJailReady(out _))
+                AcceptJail(guard, forcedByInsufficientFunds: true);
+            else
+                ShowFineOrJailPrompt(guard);
         }
-        finally
+        catch (Exception exception)
         {
-            fineOrJailOfferTask = null;
+            Log.LogError("Could not present the guard decision: " + exception);
+            if (activeJusticePrompt == prompt)
+                CompleteJusticePrompt();
         }
     }
+
+    private static int ParseFine(string answer) =>
+        Math.Abs(Mathf.Clamp(APIModelHandler.HandleNoGrammarInt(answer, 100), -1000, 1000));
 
     private async Task<int> DetermineFineAmount(NeuralNPC guard)
     {
@@ -580,9 +598,7 @@ public sealed partial class Plugin : BaseUnityPlugin
             6,
             "root ::= \"0\" | non-zero-number | \"1000\"\n"
             + "non-zero-number ::= [1-9] [0-9]{0,2}");
-        int amount = Mathf.Abs(
-            APIModelHandler.HandleNoGrammarInt(answer, 100));
-        return Mathf.Clamp(amount, 0, 1000);
+        return ParseFine(answer);
     }
 
     internal Task LetGoWithoutFine(NeuralNPC guard)
@@ -600,7 +616,6 @@ public sealed partial class Plugin : BaseUnityPlugin
             + " released the player without a fine after the guard dialogue.");
         pendingGuardIncidents.Remove(GetNpcKey(guard));
         SuppressJusticeDialogRumors(guard);
-        StopOtherGuardResponses(guard);
         CompleteJusticePrompt();
         DialogBox.Instance.QueueDialogEnd();
         DialogBox.Instance.EndDialog();
@@ -619,35 +634,36 @@ public sealed partial class Plugin : BaseUnityPlugin
         bool jailReady = IsJailReady(out string unavailableReason);
         int fineAmount = activePromptFineAmount;
         int sentenceHours = GetSentenceHours(fineAmount);
+        var prompt = activeJusticePrompt;
         DialogOption pay = new(
             "Pay Fine (" + fineAmount + " gold)",
-            () => PayFine(guard),
+            () => PayFine(guard, prompt),
             endDialog: false);
         DialogOption jail = new(
-            jailReady
-                ? "Accept Jail (" + sentenceHours + " hours)"
-                : "Jail Unavailable",
+            jailReady ? "Accept Jail (" + sentenceHours + " hours)" : "Continue Conversation",
             () =>
             {
-                if (!IsJailReady(out string reason))
+                if (activeJusticePrompt != prompt || !IsConfiguredGuardDialog(guard))
+                    return;
+                if (jailReady)
                 {
-                    UpperNotificationUI.Instance.OneOff(reason);
-                    ShowFineOrJailPrompt(guard);
+                    AcceptJail(guard);
                     return;
                 }
-                AcceptJail(guard);
+                CompleteJusticePrompt();
+                guard.GenerateSystemDialog(
+                    "There is no available jail cell. No penalty was applied. "
+                    + "Continue discussing the charge and the fine.");
             },
             endDialog: false);
 
-        string jailText = jailReady
-            ? "serve " + sentenceHours + " game hours in jail"
-            : "jail is unavailable: " + unavailableReason;
+        string instructions = jailReady
+            ? "Pay the " + fineAmount + " gold fine or serve " + sentenceHours
+                + " game hours in jail. If you cannot pay, you will be arrested."
+            : "The fine is " + fineAmount + " gold. Jail is unavailable: "
+                + unavailableReason + " You can continue discussing the charge.";
         DialogBox.Instance.DisplayTextNoDialog(
-            guard.GetFinalName() + " has detained you. Choose your penalty: "
-            + "pay the " + fineAmount + " gold fine or " + jailText + ". "
-            + "If you cannot afford the fine, you will be arrested.",
-            pay,
-            jail);
+            guard.GetFinalName() + " has detained you. " + instructions, pay, jail);
     }
 
     private void CompleteJusticePrompt()
@@ -681,31 +697,27 @@ public sealed partial class Plugin : BaseUnityPlugin
             return false;
         }
 
-        IEnumerable<JailCellSave> ordered = currentSave.jailCells
-            .OrderBy(candidate =>
-                string.Equals(
-                    candidate.id,
-                    currentSave.selectedJailCellId,
-                    StringComparison.OrdinalIgnoreCase)
-                    ? 0
-                    : 1);
-        foreach (JailCellSave candidate in ordered)
+        foreach (JailCellSave candidate in AvailableCells())
         {
-            if (IsCellConfigured(candidate, out _)
-                && !IsCellOccupied(candidate))
-            {
-                cell = candidate;
-                return true;
-            }
+            cell = candidate;
+            return true;
         }
 
-        JailCellSave selected = GetSelectedJailCell()
-            ?? currentSave.jailCells[0];
+        JailCellSave selected = GetSelectedJailCell()!;
         if (!IsCellConfigured(selected, out reason))
             return false;
 
         reason = "Every configured jail cell is currently occupied.";
         return false;
+    }
+
+    private IEnumerable<JailCellSave> AvailableCells()
+    {
+        if (currentSave == null || WorldInfoManager.Instance == null)
+            yield break;
+        foreach (JailCellSave cell in currentSave.FreeCells(WorldInfoManager.Instance.TotalTurnCount))
+            if (IsCellConfigured(cell, out _))
+                yield return cell;
     }
 
     private bool IsCellConfigured(JailCellSave cell, out string reason)
@@ -728,12 +740,17 @@ public sealed partial class Plugin : BaseUnityPlugin
             reason = cell.name + " is not currently loaded.";
             return false;
         }
+        if (Turfs.TryGetTurfComponent<Door>(destination, out _))
+        {
+            reason = cell.name + " needs a destination off the doorway.";
+            return false;
+        }
         if (TurfCollider.HasImpassableCollider(destination))
         {
             reason = cell.name + " has a blocked destination tile.";
             return false;
         }
-        if (GetConfiguredLoadedDoors(cell).Count == 0)
+        if (!GetConfiguredLoadedDoors(cell).Any())
         {
             reason = cell.name + " has no connected door currently loaded.";
             return false;
@@ -741,34 +758,16 @@ public sealed partial class Plugin : BaseUnityPlugin
         return true;
     }
 
-    private bool IsCellOccupied(JailCellSave cell)
-    {
-        if (currentSave == null || WorldInfoManager.Instance == null)
-            return false;
+    private bool IsCellOccupied(JailCellSave cell) =>
+        currentSave != null && WorldInfoManager.Instance != null
+        && currentSave.IsOccupied(cell, WorldInfoManager.Instance.TotalTurnCount);
 
-        int turn = WorldInfoManager.Instance.TotalTurnCount;
-        if (currentSave.playerReleaseTurn > turn
-            && string.Equals(
-                currentSave.playerSentenceCellId,
-                cell.id,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return currentSave.npcSentences.Any(sentence =>
-            sentence.releaseTurn > turn
-            && string.Equals(
-                sentence.cellId,
-                cell.id,
-                StringComparison.OrdinalIgnoreCase));
-    }
-
-    internal void AcceptJail(
+    private void AcceptJail(
         NeuralNPC guard,
         bool forcedByInsufficientFunds = false)
     {
-        if (!IsConfiguredGuardDialog(guard)
+        if (activeJusticePrompt == null || activeJusticeGuard != guard
+            || !IsConfiguredGuardDialog(guard)
             || currentSave == null
             || WorldInfoManager.Instance == null)
         {
@@ -780,19 +779,20 @@ public sealed partial class Plugin : BaseUnityPlugin
         {
             UpperNotificationUI.Instance.OneOff(
                 "You are already serving a jail sentence.");
+            CompleteJusticePrompt();
+            DialogBox.Instance.QueueDialogEnd();
             return;
         }
 
         if (!TryGetAvailableJailCell(out JailCellSave cell, out string reason))
         {
             UpperNotificationUI.Instance.OneOff(reason);
+            ShowFineOrJailPrompt(guard);
             return;
         }
 
         Vector2Int destination = new(cell.destinationX, cell.destinationY);
-        int fineAmount = activeJusticePrompt != null
-            ? activePromptFineAmount
-            : FineAmount;
+        int fineAmount = activePromptFineAmount;
         int sentenceHours = GetSentenceHours(fineAmount);
         int sentenceTurns = sentenceHours * WorldInfoManager.HOUR_TURN_LENGTH;
         currentSave.playerReleaseTurn =
@@ -815,7 +815,6 @@ public sealed partial class Plugin : BaseUnityPlugin
             guard,
             "was jailed for " + sentenceHours + " game hours");
         SuppressJusticeDialogRumors(guard);
-        StopOtherGuardResponses(guard);
         CompleteJusticePrompt();
         SaveDatabase();
         UpperNotificationUI.Instance.OneOff(
@@ -829,32 +828,56 @@ public sealed partial class Plugin : BaseUnityPlugin
         DialogBox.Instance.EndDialog();
     }
 
+    private readonly Dictionary<string, Door> loadedDoors = new(StringComparer.OrdinalIgnoreCase);
+    private int indexedDoorCount = -1;
+    private int lastSentenceTurn = -1;
+    private bool retryDoorClose;
+
+    internal void InvalidateDoors()
+    {
+        loadedDoors.Clear();
+        indexedDoorCount = -1;
+        lastSentenceTurn = -1;
+    }
+
+    private void IndexDoors()
+    {
+        if (indexedDoorCount == Door.allDoors.Count)
+            return;
+        loadedDoors.Clear();
+        foreach (Door door in Door.allDoors)
+            if (door != null)
+                loadedDoors[GetDoorKey(door)] = door;
+        indexedDoorCount = Door.allDoors.Count;
+    }
+
     internal bool IsJailDoorLockedDown(Door door)
     {
-        RefreshSaveIdentity();
-        if (currentSave == null)
+        // Door interactions also run for ordinary NPC navigation and during
+        // deserialization. The load callback and player tick own save identity.
+        if (SerializationManager.loadingSave)
             return false;
-
+        if (currentSave == null || (currentSave.playerReleaseTurn < 0
+            && currentSave.npcSentences.Count == 0))
+            return false;
         string key = GetDoorKey(door);
-        JailCellSave? cell = currentSave.jailCells.FirstOrDefault(
-            candidate => Contains(candidate.doorKeys, key));
-        return cell != null && IsCellOccupied(cell);
+        foreach (JailCellSave cell in currentSave.jailCells)
+            if (Contains(cell.doorKeys, key))
+                return IsCellOccupied(cell);
+        return false;
     }
 
-    internal bool CanPlayerGuardOperateJailDoor(
-        Door door,
-        GameObject caller)
-    {
-        return PlayerIsGuard
-            && Player.Instance != null
-            && caller == Player.Instance.gameObject
-            && IsJailDoorLockedDown(door);
-    }
+    internal bool CanPlayerGuardOperateJailDoor(GameObject caller) =>
+        PlayerIsGuard && RemainingSentenceHours == 0 && Player.Instance != null
+        && caller == Player.Instance.gameObject;
 
     internal void MarkPlayerGuardOpenedJailDoor(Door door)
     {
-        if (door.IsOpen && IsJailDoorLockedDown(door))
-            playerGuardOpenedJailDoorKeys.Add(GetDoorKey(door));
+        if (!door.IsOpen)
+            return;
+        playerGuardOpenedJailDoorKeys.Add(GetDoorKey(door));
+        // Also close abandoned doors if the guard turns away without crossing.
+        door.MarkForClosing(3);
     }
 
     private void MaintainSentence()
@@ -863,27 +886,42 @@ public sealed partial class Plugin : BaseUnityPlugin
             return;
 
         int turn = WorldInfoManager.Instance.TotalTurnCount;
-        if (currentSave.playerReleaseTurn >= 0
-            && turn >= currentSave.playerReleaseTurn)
+        bool changed = false;
+        if (currentSave.playerReleaseTurn >= 0 && turn >= currentSave.playerReleaseTurn)
         {
             ReleasePlayerPrisoner();
+            changed = true;
         }
 
-        foreach (NpcSentenceSave sentence in currentSave.npcSentences.ToList())
+        bool active = currentSave.npcSentences.Count != 0 || currentSave.playerReleaseTurn >= 0;
+        if (active && (lastSentenceTurn != turn || retryDoorClose
+            || indexedDoorCount != Door.allDoors.Count))
         {
-            if (turn >= sentence.releaseTurn)
-                ReleaseNpcPrisoner(sentence);
-            else
-                EnsureNpcJailRoutine(sentence);
+            lastSentenceTurn = turn;
+            retryDoorClose = false;
+            if (currentSave.npcSentences.Count != 0)
+            {
+                for (int i = currentSave.npcSentences.Count - 1; i >= 0; i--)
+                {
+                    NpcSentenceSave sentence = currentSave.npcSentences[i];
+                    rosterByKey.TryGetValue(sentence.npcKey, out NeuralNPC npc);
+                    if (turn >= sentence.releaseTurn)
+                    {
+                        ReleaseNpcPrisoner(sentence, npc);
+                        changed = true;
+                    }
+                    else if (npc != null)
+                        EnsureNpcJailRoutine(sentence, npc);
+                }
+            }
+            foreach (JailCellSave cell in currentSave.jailCells)
+                if (IsCellOccupied(cell))
+                    CloseAndLockCellDoors(cell, preservePlayerGuardOpenedDoor: true);
         }
 
-        foreach (JailCellSave cell in currentSave.jailCells
-                     .Where(IsCellOccupied))
-            CloseAndLockCellDoors(
-                cell,
-                preservePlayerGuardOpenedDoor: true);
-
-        ApplyPendingDoorReleases();
+        changed |= ApplyPendingDoorReleases();
+        if (changed)
+            SaveDatabase();
     }
 
     private void ReleasePlayerPrisoner()
@@ -896,10 +934,7 @@ public sealed partial class Plugin : BaseUnityPlugin
         currentSave.playerSentenceCellId = "";
         if (cell != null)
             AddPendingDoorReleases(cell);
-        ApplyPendingDoorReleases();
-        SaveDatabase();
-        UpperNotificationUI.Instance?.OneOff(
-            "Your sentence is complete. The jail is open.");
+        UpperNotificationUI.Instance?.OneOff("Your jail sentence is complete.");
     }
 
     private void CloseAndLockCellDoors(
@@ -910,20 +945,26 @@ public sealed partial class Plugin : BaseUnityPlugin
         {
             try
             {
+                door.isLocked = true;
+                if (!door.IsOpen)
+                    continue;
                 string key = GetDoorKey(door);
                 if (preservePlayerGuardOpenedDoor
-                    && door.IsOpen
                     && playerGuardOpenedJailDoorKeys.Contains(key))
                 {
-                    door.isLocked = true;
                     continue;
                 }
 
                 playerGuardOpenedJailDoorKeys.Remove(key);
+                if (!(bool)DoorCanCloseMethod.Invoke(door, null))
+                {
+                    retryDoorClose = true;
+                    door.MarkForClosing(1);
+                    continue;
+                }
                 DoorCloseMethod.Invoke(
                     door,
                     new object[] { door.gameObject, true });
-                door.isLocked = true;
             }
             catch (Exception exception)
             {
@@ -934,37 +975,30 @@ public sealed partial class Plugin : BaseUnityPlugin
         }
     }
 
-    private void ApplyPendingDoorReleases()
+    private bool ApplyPendingDoorReleases()
     {
         if (currentSave == null)
-            return;
+            return false;
 
         bool changed = false;
         foreach (JailCellSave cell in currentSave.jailCells)
         {
-            if (cell.pendingReleaseDoorKeys.Count == 0
-                || IsCellOccupied(cell))
-            {
+            if (cell.pendingReleaseDoorKeys.Count == 0 || IsCellOccupied(cell))
                 continue;
-            }
 
-            List<string> pending = new(cell.pendingReleaseDoorKeys);
-            foreach (Door door in Door.allDoors
-                         .Where(door => door != null)
-                         .ToList())
+            IndexDoors();
+            for (int i = cell.pendingReleaseDoorKeys.Count - 1; i >= 0; i--)
             {
-                string key = GetDoorKey(door);
-                if (!Contains(pending, key))
+                string key = cell.pendingReleaseDoorKeys[i];
+                if (!loadedDoors.TryGetValue(key, out Door door) || door == null
+                    || !UnlockAndOpenDoor(door))
                     continue;
-
                 playerGuardOpenedJailDoorKeys.Remove(key);
-                UnlockAndOpenDoor(door);
-                changed |= Remove(cell.pendingReleaseDoorKeys, key);
+                cell.pendingReleaseDoorKeys.RemoveAt(i);
+                changed = true;
             }
         }
-
-        if (changed)
-            SaveDatabase();
+        return changed;
     }
 
     private static void AddPendingDoorReleases(JailCellSave cell)
@@ -976,20 +1010,22 @@ public sealed partial class Plugin : BaseUnityPlugin
         }
     }
 
-    private static void UnlockAndOpenDoor(Door door)
+    private static bool UnlockAndOpenDoor(Door door)
     {
         try
         {
+            door.MarkForClosing(0);
             door.isLocked = false;
-            DoorOpenMethod.Invoke(
-                door,
-                new object[] { door.gameObject, true });
+            if (!door.IsOpen)
+                DoorOpenMethod.Invoke(door, new object[] { door.gameObject, true });
+            return door.IsOpen && !door.isLocked;
         }
         catch (Exception exception)
         {
             Log.LogWarning(
                 "Could not open released jail door "
                 + GetDoorDisplayName(door) + ": " + exception.Message);
+            return false;
         }
     }
 
@@ -1011,13 +1047,6 @@ public sealed partial class Plugin : BaseUnityPlugin
             return Mathf.CeilToInt(
                 turns / (float)WorldInfoManager.HOUR_TURN_LENGTH);
         }
-    }
-
-    internal bool IsJailDoor(Door door)
-    {
-        return currentSave != null
-            && currentSave.jailCells.Any(cell =>
-                Contains(cell.doorKeys, GetDoorKey(door)));
     }
 
     internal int JailDoorCount => currentSave?.jailCells
@@ -1089,7 +1118,7 @@ public sealed partial class Plugin : BaseUnityPlugin
             return false;
         }
 
-        List<Door> loadedDoors = GetConfiguredLoadedDoors(cell);
+        List<Door> loadedDoors = GetConfiguredLoadedDoors(cell).ToList();
         if (loadedDoors.Count < cell.doorKeys.Count)
         {
             reason = "Load every door connected to " + cell.name
@@ -1098,7 +1127,13 @@ public sealed partial class Plugin : BaseUnityPlugin
         }
 
         foreach (Door door in loadedDoors)
-            UnlockAndOpenDoor(door);
+        {
+            if (!UnlockAndOpenDoor(door))
+            {
+                reason = "Could not open " + GetDoorDisplayName(door) + ".";
+                return false;
+            }
+        }
         currentSave.jailCells.Remove(cell);
         currentSave.selectedJailCellId =
             currentSave.jailCells.FirstOrDefault()?.id ?? "";
@@ -1112,6 +1147,10 @@ public sealed partial class Plugin : BaseUnityPlugin
         JailCellSave? selected = GetSelectedJailCell();
         if (currentSave == null || selected == null)
             return "Add or select a jail cell first.";
+        if (selected.hasDestination && door.transform.GetVector2IntPosition()
+            == new Vector2Int(selected.destinationX, selected.destinationY)
+            && !Contains(selected.doorKeys, GetDoorKey(door)))
+            return "Move the cell destination off this doorway first.";
 
         string key = GetDoorKey(door);
         JailCellSave? owner = currentSave.jailCells.FirstOrDefault(cell =>
@@ -1119,11 +1158,14 @@ public sealed partial class Plugin : BaseUnityPlugin
         if (owner != null && IsCellOccupied(owner))
             return owner.name + " is occupied; its doors cannot be reassigned.";
 
+        if (owner != null && (owner == selected || Contains(owner.pendingReleaseDoorKeys, key))
+            && !UnlockAndOpenDoor(door))
+            return "Could not safely disconnect " + GetDoorDisplayName(door) + ".";
+
         if (owner == selected)
         {
             Remove(selected.doorKeys, key);
             Remove(selected.pendingReleaseDoorKeys, key);
-            UnlockAndOpenDoor(door);
             SaveDatabase();
             return GetDoorDisplayName(door) + " was disconnected from "
                 + selected.name + ".";
@@ -1142,24 +1184,30 @@ public sealed partial class Plugin : BaseUnityPlugin
             + selected.name + ".";
     }
 
-    internal void SetJailCell(Vector2Int position)
+    internal string SetJailCell(Vector2Int position)
     {
         RefreshSaveIdentity();
-        JailCellSave? cell = GetSelectedJailCell();
         if (currentSave == null)
-            return;
+            return "No loaded save is active.";
+        JailCellSave? cell = GetSelectedJailCell();
+        if (cell != null && IsCellOccupied(cell))
+            return cell.name + " cannot be moved while occupied.";
+        if (Turfs.TryGetTurfComponent<Door>(position, out _))
+            return "Choose a tile inside the cell, clear of the doorway.";
+        foreach (JailCellSave other in currentSave.jailCells)
+            if (other != cell && other.hasDestination && other.destinationX == position.x
+                && other.destinationY == position.y)
+                return other.name + " already uses this destination.";
         if (cell == null)
         {
             AddJailCell();
-            cell = GetSelectedJailCell();
+            cell = GetSelectedJailCell()!;
         }
-        if (cell == null)
-            return;
-
         cell.hasDestination = true;
         cell.destinationX = position.x;
         cell.destinationY = position.y;
         SaveDatabase();
+        return cell.name + " destination set to " + position.x + ", " + position.y + ".";
     }
 
     internal bool TryGetJailCell(out Vector2Int position)
@@ -1187,12 +1235,12 @@ public sealed partial class Plugin : BaseUnityPlugin
             string.Equals(cell.id, id, StringComparison.OrdinalIgnoreCase));
     }
 
-    private List<Door> GetConfiguredLoadedDoors(JailCellSave cell)
+    private IEnumerable<Door> GetConfiguredLoadedDoors(JailCellSave cell)
     {
-        return Door.allDoors
-            .Where(door => door != null
-                && Contains(cell.doorKeys, GetDoorKey(door)))
-            .ToList();
+        IndexDoors();
+        foreach (string key in cell.doorKeys)
+            if (loadedDoors.TryGetValue(key, out Door door) && door != null)
+                yield return door;
     }
 
     internal static string GetDoorKey(Door door)
@@ -1217,29 +1265,16 @@ public sealed partial class Plugin : BaseUnityPlugin
         return label + " at " + position.x + ", " + position.y;
     }
 
-    private static void StopOtherGuardResponses(NeuralNPC activeGuard)
+    private void StopGuardResponse(NeuralNPC guard)
     {
-        if (NeuralNPC.neuralNPCs == null)
-            return;
-
-        foreach (NeuralNPC guard in NeuralNPC.neuralNPCs.Values
-                     .Where(npc => npc != null && npc != activeGuard))
-        {
-            StopGuardResponse(guard);
-        }
-    }
-
-    private static void StopGuardResponse(NeuralNPC guard)
-    {
+        pendingGuardIncidents.Remove(GetNpcKey(guard));
         NPCRoutineExecutor executor = guard.GetComponent<NPCRoutineExecutor>();
         if (executor == null || executor.currentRoutine == null)
             return;
-        if (executor.currentRoutine
-            .GetRoutineArgument<RoutineArgument_GuardResponse>() == null)
-        {
-            return;
-        }
-        executor.StopOverrideRoutine(executor.currentRoutine);
+        NPCRoutine? response = executor.GetCurrentAndPreOverrideRoutines()
+            .FirstOrDefault(routine => routine?.GetRoutineArgument<RoutineArgument_GuardResponse>() != null);
+        if (response != null)
+            RestoreNpcSchedule(executor, response);
     }
 
     private void LoadDatabase()
@@ -1249,14 +1284,26 @@ public sealed partial class Plugin : BaseUnityPlugin
             if (!File.Exists(DatabasePath))
                 return;
             database = JsonConvert.DeserializeObject<GuardDatabase>(
-                File.ReadAllText(DatabasePath)) ?? new GuardDatabase();
+                File.ReadAllText(DatabasePath))
+                ?? throw new InvalidDataException("Empty guard database.");
             database.Normalize();
-            PruneLegacyMainMenuEntries();
         }
         catch (Exception exception)
         {
             database = new GuardDatabase();
-            Log.LogError("Could not load guard configuration: " + exception);
+            databaseWriteBlocked = true;
+            Log.LogError("Could not load guard configuration. Writes disabled to protect "
+                + DatabasePath + ": " + exception);
+            return;
+        }
+
+        try
+        {
+            PruneLegacyMainMenuEntries();
+        }
+        catch (Exception exception)
+        {
+            Log.LogWarning("Skipped legacy menu cleanup: " + exception.Message);
         }
     }
 
@@ -1275,6 +1322,11 @@ public sealed partial class Plugin : BaseUnityPlugin
             .Where(pair => pair.Value.IsUntouchedDefault())
             .Select(pair => pair.Key)
             .ToList();
+        if (candidates.Count == 0)
+        {
+            database.menuEntryCleanupVersion = 1;
+            return;
+        }
         HashSet<string> realRunIds =
             new(StringComparer.OrdinalIgnoreCase);
         Dictionary<string, byte[]> needles = candidates.ToDictionary(
@@ -1315,6 +1367,9 @@ public sealed partial class Plugin : BaseUnityPlugin
                 }
             }
         }
+
+        if (realRunIds.Count == 0)
+            return;
 
         int removed = 0;
         foreach (string id in candidates.Where(id => !realRunIds.Contains(id)))
@@ -1357,26 +1412,44 @@ public sealed partial class Plugin : BaseUnityPlugin
 
     private void SaveDatabase()
     {
+        if (currentSave != null)
+            database.saves[currentRunId] = currentSave;
+        WriteDatabase();
+    }
+
+    private void WriteDatabase()
+    {
+        if (databaseWriteBlocked)
+            return;
         try
         {
-            string? directory = Path.GetDirectoryName(DatabasePath);
-            if (!string.IsNullOrWhiteSpace(directory))
-                Directory.CreateDirectory(directory);
-            File.WriteAllText(
-                DatabasePath,
+            string path = DatabasePath;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            string temporary = path + ".tmp";
+            File.WriteAllText(temporary,
                 JsonConvert.SerializeObject(database, Formatting.Indented));
+            if (File.Exists(path))
+                File.Replace(temporary, path, path + ".bak");
+            else
+                File.Move(temporary, path);
+            databaseDirty = false;
         }
         catch (Exception exception)
         {
-            Log.LogError("Could not save guard configuration: " + exception);
+            if (!databaseDirty)
+                Log.LogError("Could not save guard configuration: " + exception);
+            databaseDirty = true;
+            nextDatabaseRetry = Time.unscaledTime + 30f;
         }
     }
 
-    private static bool Contains(IEnumerable<string> values, string value) =>
-        values.Any(item => string.Equals(
-            item,
-            value,
-            StringComparison.OrdinalIgnoreCase));
+    private static bool Contains(List<string> values, string value)
+    {
+        foreach (string item in values)
+            if (string.Equals(item, value, StringComparison.OrdinalIgnoreCase))
+                return true;
+        return false;
+    }
 
     private static bool Remove(ICollection<string> values, string value)
     {
@@ -1494,12 +1567,24 @@ internal sealed class ExpandedCallGuardsFunction : NPCFunction_CallGuards
         Plugin.Instance.InvokeCallGuards(owner);
 }
 
+[HarmonyPatch(typeof(Player), "Update")]
+internal static class GuardMaintenancePatch
+{
+    [HarmonyPostfix]
+    private static void Tick()
+    {
+        if (!ReferenceEquals(Plugin.Instance, null))
+            Plugin.Instance.RunManagedUpdate();
+    }
+}
+
 [HarmonyPatch(typeof(NeuralNPC), "Awake")]
 internal static class NeuralNpcCallGuardsInstallPatch
 {
     [HarmonyPostfix]
     private static void InstallExpandedDispatcher(NeuralNPC __instance)
     {
+        Plugin.Instance.InvalidateRoster();
         Plugin.EnsureExpandedCallGuardsFunction(__instance);
     }
 }
@@ -1523,15 +1608,12 @@ internal static class JailDoorInteractionLockdownPatch
         GameObject caller)
     {
         if (ReferenceEquals(Plugin.Instance, null)
-            || !Plugin.Instance.IsJailDoorLockedDown(__instance)
-            || __instance.IsOpen)
+            || __instance.IsOpen || !Plugin.Instance.IsJailDoorLockedDown(__instance))
         {
             return true;
         }
 
-        if (Plugin.Instance.CanPlayerGuardOperateJailDoor(
-                __instance,
-                caller))
+        if (Plugin.Instance.CanPlayerGuardOperateJailDoor(caller))
         {
             return true;
         }
@@ -1563,9 +1645,7 @@ internal static class JailDoorOpenLockdownPatch
             return true;
         }
 
-        if (!Plugin.Instance.CanPlayerGuardOperateJailDoor(
-                __instance,
-                caller))
+        if (!Plugin.Instance.CanPlayerGuardOperateJailDoor(caller))
         {
             return false;
         }
@@ -1575,7 +1655,7 @@ internal static class JailDoorOpenLockdownPatch
         return true;
     }
 
-    [HarmonyPostfix]
+    [HarmonyFinalizer]
     private static void RestoreGuardOpenedDoorLock(
         Door __instance,
         bool __state)
@@ -1583,7 +1663,7 @@ internal static class JailDoorOpenLockdownPatch
         if (!__state || ReferenceEquals(Plugin.Instance, null))
             return;
 
-        if (Plugin.Instance.IsJailDoorLockedDown(__instance))
+        if (__instance != null && Plugin.Instance.IsJailDoorLockedDown(__instance))
         {
             __instance.isLocked = true;
             Plugin.Instance.MarkPlayerGuardOpenedJailDoor(__instance);
@@ -1594,22 +1674,37 @@ internal static class JailDoorOpenLockdownPatch
 [HarmonyPatch(typeof(Door), nameof(Door.OnSteppedOn))]
 internal static class PlayerGuardJailDoorAutoClosePatch
 {
-    [HarmonyPostfix]
-    private static void CloseAfterPlayerGuardPassesThrough(
-        Door __instance,
-        GameObject caller)
+    [HarmonyPrefix]
+    private static bool CloseAfterPlayerGuardPassesThrough(Door __instance, GameObject caller)
     {
-        if (ReferenceEquals(Plugin.Instance, null)
-            || !__instance.IsOpen
-            || !Plugin.Instance.CanPlayerGuardOperateJailDoor(
-                __instance,
-                caller))
-        {
-            return;
-        }
+        if (ReferenceEquals(Plugin.Instance, null) || !__instance.IsOpen
+            || !Plugin.Instance.IsJailDoorLockedDown(__instance)
+            || !Plugin.Instance.CanPlayerGuardOperateJailDoor(caller))
+            return true;
 
         __instance.MarkForClosing(1);
+        return false; // Authorized passage is not trespassing.
     }
+}
+
+[HarmonyPatch(typeof(Door), nameof(Door.TryUnlock))]
+internal static class JailDoorUnlockPatch
+{
+    [HarmonyPrefix]
+    private static bool KeepOccupiedCellLocked(Door __instance, ref bool __result)
+    {
+        if (!Plugin.Instance.IsJailDoorLockedDown(__instance))
+            return true;
+        __result = false;
+        return false;
+    }
+}
+
+[HarmonyPatch(typeof(Door), "Start")]
+internal static class JailDoorIndexPatch
+{
+    [HarmonyPostfix]
+    private static void DoorLoaded() => Plugin.Instance.InvalidateDoors();
 }
 
 [HarmonyPatch(
@@ -1626,189 +1721,6 @@ internal static class JailedNpcOverrideRoutinePatch
             || !Plugin.Instance.ShouldBlockNpcRoutineWhileJailed(
                 __instance,
                 npcRoutine);
-    }
-}
-
-internal sealed class GuardDatabase
-{
-    public int menuEntryCleanupVersion;
-    public Dictionary<string, GuardSave> saves =
-        new(StringComparer.OrdinalIgnoreCase);
-
-    internal void Normalize()
-    {
-        saves ??= new Dictionary<string, GuardSave>(
-            StringComparer.OrdinalIgnoreCase);
-        foreach (GuardSave save in saves.Values)
-            save?.Normalize();
-    }
-}
-
-internal sealed class GuardSave
-{
-    public List<string> guardKeys = new();
-    public bool playerIsGuard;
-    public List<JailCellSave> jailCells = new();
-    public string selectedJailCellId = "";
-    public int playerReleaseTurn = -1;
-    public string playerSentenceCellId = "";
-    public List<NpcSentenceSave> npcSentences = new();
-
-    // Legacy single-cell fields retained only for automatic v1.0 migration.
-    public List<string> jailDoorKeys = new();
-    public bool hasJailCell;
-    public int jailCellX = 0;
-    public int jailCellY = 0;
-    public bool useBaseGameFine = true;
-    public int fineAmount = 100;
-    public bool useFineBasedSentence = true;
-    public int fixedSentenceHours = 24;
-    public int goldPerJailHour = 5;
-    public int releaseTurn = -1;
-    public List<string> pendingReleaseDoorKeys = new();
-
-    internal static GuardSave CreateDefault()
-    {
-        GuardSave save = new();
-        save.guardKeys.Add(NPCName.Darian.ToString());
-        return save;
-    }
-
-    internal void Normalize()
-    {
-        guardKeys ??= new List<string>();
-        jailCells ??= new List<JailCellSave>();
-        npcSentences ??= new List<NpcSentenceSave>();
-        jailDoorKeys ??= new List<string>();
-        pendingReleaseDoorKeys ??= new List<string>();
-        selectedJailCellId ??= "";
-        playerSentenceCellId ??= "";
-
-        if (jailCells.Count == 0
-            && (hasJailCell
-                || jailDoorKeys.Count > 0
-                || pendingReleaseDoorKeys.Count > 0
-                || releaseTurn >= 0))
-        {
-            JailCellSave migrated = new()
-            {
-                id = "legacy-cell",
-                name = "Cell 1",
-                hasDestination = hasJailCell,
-                destinationX = jailCellX,
-                destinationY = jailCellY,
-                doorKeys = new List<string>(jailDoorKeys),
-                pendingReleaseDoorKeys =
-                    new List<string>(pendingReleaseDoorKeys)
-            };
-            jailCells.Add(migrated);
-            selectedJailCellId = migrated.id;
-            if (releaseTurn >= 0)
-            {
-                playerReleaseTurn = releaseTurn;
-                playerSentenceCellId = migrated.id;
-            }
-        }
-
-        for (int index = 0; index < jailCells.Count; index++)
-            jailCells[index].Normalize(index + 1);
-        HashSet<string> assignedDoors =
-            new(StringComparer.OrdinalIgnoreCase);
-        foreach (JailCellSave cell in jailCells)
-        {
-            cell.doorKeys.RemoveAll(key => !assignedDoors.Add(key));
-            cell.pendingReleaseDoorKeys.RemoveAll(key =>
-                !cell.doorKeys.Any(doorKey => string.Equals(
-                    doorKey,
-                    key,
-                    StringComparison.OrdinalIgnoreCase)));
-        }
-        npcSentences.RemoveAll(sentence => sentence == null);
-        foreach (NpcSentenceSave sentence in npcSentences)
-            sentence.Normalize();
-
-        if (jailCells.Count > 0
-            && !jailCells.Any(cell => string.Equals(
-                cell.id,
-                selectedJailCellId,
-                StringComparison.OrdinalIgnoreCase)))
-        {
-            selectedJailCellId = jailCells[0].id;
-        }
-
-        jailDoorKeys.Clear();
-        pendingReleaseDoorKeys.Clear();
-        hasJailCell = false;
-        releaseTurn = -1;
-        fineAmount = Mathf.Clamp(fineAmount, 1, 1000);
-        fixedSentenceHours = Mathf.Clamp(fixedSentenceHours, 1, 1000);
-        goldPerJailHour = Mathf.Clamp(goldPerJailHour, 1, 1000);
-    }
-
-    internal bool IsUntouchedDefault()
-    {
-        return guardKeys.Count == 1
-            && string.Equals(
-                guardKeys[0],
-                NPCName.Darian.ToString(),
-                StringComparison.OrdinalIgnoreCase)
-            && !playerIsGuard
-            && jailCells.Count == 0
-            && playerReleaseTurn < 0
-            && npcSentences.Count == 0
-            && useBaseGameFine
-            && fineAmount == 100
-            && useFineBasedSentence
-            && fixedSentenceHours == 24
-            && goldPerJailHour == 5;
-    }
-}
-
-internal sealed class JailCellSave
-{
-    public string id = "";
-    public string name = "";
-    public bool hasDestination;
-    public int destinationX;
-    public int destinationY;
-    public List<string> doorKeys = new();
-    public List<string> pendingReleaseDoorKeys = new();
-
-    internal void Normalize(int index)
-    {
-        if (string.IsNullOrWhiteSpace(id))
-            id = Guid.NewGuid().ToString("N");
-        if (string.IsNullOrWhiteSpace(name))
-            name = "Cell " + index;
-        doorKeys ??= new List<string>();
-        pendingReleaseDoorKeys ??= new List<string>();
-        doorKeys = doorKeys
-            .Where(key => !string.IsNullOrWhiteSpace(key))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        pendingReleaseDoorKeys = pendingReleaseDoorKeys
-            .Where(key => !string.IsNullOrWhiteSpace(key))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-    }
-}
-
-internal sealed class NpcSentenceSave
-{
-    public string npcKey = "";
-    public string npcName = "";
-    public string cellId = "";
-    public int releaseTurn = -1;
-    public int fineAmount;
-    public string law = "";
-
-    internal void Normalize()
-    {
-        npcKey ??= "";
-        npcName ??= "";
-        cellId ??= "";
-        law ??= "";
-        fineAmount = Mathf.Clamp(fineAmount, 0, 1000);
     }
 }
 
@@ -1859,16 +1771,21 @@ internal static class GuardResolutionButtonsPatch
     private static void AddResolutionChoices(
         List<UpperButtonOption> upperButtonOptions)
     {
+        // AddUpperButtonOption feeds a copy of the prior options back to Draw.
+        upperButtonOptions.RemoveAll(option =>
+            option.label == "Resolve Fine or Jail"
+            || option.label == "Guard: Decide Punishment"
+            || option.label == "Guard: Accuse of Lawbreaking"
+            || (option.label.StartsWith("Guard: Release ", StringComparison.Ordinal)
+                && option.label.EndsWith(" Early", StringComparison.Ordinal)));
         NeuralNPC target = NeuralNPC.currentActiveDialogNeuralNPC;
-        if (target == null)
+        if (target == null || DialogBox.Instance.endDialogQueued)
             return;
+        Plugin.Instance.RefreshSaveIdentity();
 
-        if (Plugin.Instance.IsManagedGuardResponse(target)
-            && !upperButtonOptions.Any(option =>
-                option.label.StartsWith(
-                    "Resolve Fine or Jail",
-                    StringComparison.Ordinal)))
+        if (Plugin.Instance.IsManagedGuardResponse(target))
         {
+            Plugin.Instance.SuppressJusticeDialogRumors(target);
             upperButtonOptions.Add(new UpperButtonOption(
                 "Resolve Fine or Jail",
                 () => _ = Plugin.Instance.OfferFineOrJail(target)));
@@ -1876,11 +1793,7 @@ internal static class GuardResolutionButtonsPatch
 
         if (Plugin.Instance.HasPendingPlayerGuardAccusation)
         {
-            if (Plugin.Instance.PendingPlayerGuardResponsesComplete
-                && !upperButtonOptions.Any(option =>
-                    option.label.StartsWith(
-                        "Guard: Decide Punishment",
-                        StringComparison.Ordinal)))
+            if (Plugin.Instance.PendingPlayerGuardResponsesComplete)
             {
                 upperButtonOptions.Add(new UpperButtonOption(
                     "Guard: Decide Punishment",
@@ -1893,28 +1806,15 @@ internal static class GuardResolutionButtonsPatch
             Plugin.Instance.GetPlayerGuardEarlyReleaseCandidates(target);
         foreach (NeuralNPC prisoner in releaseCandidates)
         {
-            string label = releaseCandidates.Count == 1
+            string label = NeuralNPC.multiDialogParticipants == null
                 ? "Guard: Release Prisoner Early"
                 : "Guard: Release " + prisoner.GetFinalName() + " Early";
-            if (upperButtonOptions.Any(option => string.Equals(
-                    option.label,
-                    label,
-                    StringComparison.Ordinal)))
-            {
-                continue;
-            }
-
             upperButtonOptions.Add(new UpperButtonOption(
                 label,
                 () => Plugin.Instance.ReleaseNpcPrisonerEarly(prisoner)));
         }
 
-        if (Plugin.Instance.CanPlayerGuardActOn(target)
-            && !Plugin.Instance.IsPlayerGuardSetupActive
-            && !upperButtonOptions.Any(option =>
-                option.label.StartsWith(
-                    "Guard: Accuse",
-                    StringComparison.Ordinal)))
+        if (!Plugin.Instance.IsPlayerGuardSetupActive && Plugin.Instance.CanAccuseParticipant(target))
         {
             upperButtonOptions.Add(new UpperButtonOption(
                 "Guard: Accuse of Lawbreaking",
@@ -1931,7 +1831,54 @@ internal static class GuardResolutionButtonsPatch
     }
 }
 
-[HarmonyPatch(typeof(DialogBox), "Update")]
+[HarmonyPatch(typeof(NPCRoutineExecutor), "OnPostProcessTurn")]
+internal static class JailRoutineTurnPatch
+{
+    [HarmonyPrefix]
+    private static bool ProcessTurn(NPCRoutineExecutor __instance) =>
+        Plugin.Instance.ProcessJailTurn(__instance);
+}
+
+[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.SendInput))]
+internal static class GuardLawInputPatch
+{
+    [HarmonyPrefix]
+    private static void PreventLawTextTransfers(TMPro.TMP_InputField ___inputField)
+    {
+        // Silverpine interprets *give 20 gold* as a real transaction before
+        // invoking the text callback. A law is plain text, not a player action.
+        if (Plugin.Instance.IsEnteringGuardLaw && ___inputField != null
+            && ___inputField.text.IndexOf('*') >= 0)
+            ___inputField.SetTextWithoutNotify(___inputField.text.Replace('*', ' '));
+    }
+}
+
+[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.SetTalkAllowedState))]
+internal static class GuardResponseReadyPatch
+{
+    [HarmonyPostfix]
+    private static void OnTalkStateChanged(DialogBox __instance, bool state)
+    {
+        if (state)
+            Plugin.Instance.OnTalkRestored(__instance);
+    }
+}
+
+[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.QueueDialogEnd))]
+internal static class GuardDialogEndPatch
+{
+    [HarmonyPrefix]
+    private static void CancelPendingActions() => Plugin.Instance.OnDialogEnding();
+}
+
+[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.CloseBox))]
+internal static class GuardDialogClosedPatch
+{
+    [HarmonyPrefix]
+    private static void CancelPendingActions() => Plugin.Instance.OnDialogEnding();
+}
+
+[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StopContinueOnlyMode))]
 internal static class PendingPlayerGuardLeaveLockPatch
 {
     [HarmonyPostfix]
@@ -1989,9 +1936,10 @@ internal static class ReplaceAutomaticGuardFinePatch
         CustomNeuralFunctionCallFine.NPCFunction_Fine __instance,
         ref Task __result)
     {
-        if (!Plugin.Instance.IsConfiguredGuardDialog(__instance.owner))
+        if (!Plugin.Instance.IsConfiguredGuard(__instance.owner))
             return true;
 
+        // A delayed native result must never charge gold after the case ended.
         __result = Plugin.Instance.OfferFineOrJail(__instance.owner);
         return false;
     }
@@ -2007,7 +1955,7 @@ internal static class ReplaceAutomaticGuardReleasePatch
         CustomNeuralFunctionCallFine.NPCFunction_LetGo __instance,
         ref Task __result)
     {
-        if (!Plugin.Instance.IsConfiguredGuardDialog(__instance.owner))
+        if (!Plugin.Instance.IsConfiguredGuard(__instance.owner))
             return true;
 
         __result = Plugin.Instance.LetGoWithoutFine(__instance.owner);

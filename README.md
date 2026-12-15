@@ -3,29 +3,41 @@
 `SilverpineGuardSystem` is a BepInEx plugin that expands Silverpine's built-in
 `NeuralNPC` `call_guards` function.
 
-Current version: **1.3.5**.
+Current version: **1.3.6**.
 
-Version 1.3.5 corrects witnessed-crime confirmation: a responder already handling
-another incident, or prevented from accepting the response routine, no longer
-reports success. A confirmed report requires an actually installed new response
-routine; failed reports create no pending incident or success notification.
+### Changes in 1.3.6
+
+- Dialogue calls and witnessed crimes choose the nearest available responder by
+  tile distance. A busy or jailed guard is skipped, and resolving one case
+  leaves other investigations alone. Custom guards still use their names.
+- The manager reuses NPC rows while filtering. Guard and jail maintenance
+  reuses roster and door indexes and runs on the active player across loads.
+- Fine prompts reset after immediate arrests or interrupted conversations.
+  If no jail is available, the player can return to the discussion.
+- Multi-NPC cases reserve all required cells before applying outcomes.
+  NPCs can pay fines even without an inventory. Accusations wait for each
+  speaker to finish and release the Leave lock if dialogue generation fails.
+- Guard passage closes a door after crossing or after three clear turns if
+  abandoned. Jailed guards cannot open their own cell. A failed or unloaded
+  door release stays queued. Occupied destinations cannot be moved.
+- New runs are written only when settings or sentences change. Writes replace
+  `guards.json` atomically, with the previous version in `guards.json.bak`.
+  A failed initial read disables writes for that session to protect the file.
 
 ### Reporting witnessed crimes from other mods
 
 Version 1.3.4 adds the public, synchronous, main-thread API
 `Plugin.TryReportWitnessedCrime(NeuralNPC caller, string reason, Vector2Int incident)`.
-The reason completes the phrase "the player ...". In 1.3.5, it returns true only
-when a configured guard accepts a new response routine, then records the pending
-incident for the existing fine/jail/release flow. Busy guards keep their current
-incident and return false; rejected routines also return false without recording
-an incident or displaying a successful guard call. A guard witness may respond
-directly. It does not ask the
-dialogue model for a reason, end unrelated dialogue, or broadcast a crime rumor.
+The reason completes the phrase "the player ...". A designated guard witness
+may respond directly. Other witnesses call the closest available guard to the
+supplied incident tile. Equal distances are resolved by name. The API returns
+true only when the responder accepts the new routine. Failed attempts create
+no pending incident or successful-call notification. This does not query the
+dialogue model, end unrelated dialogue, or broadcast a crime rumor.
 The API respects the active save's guard roster and supported Silverpine area.
 
 Breaking and Entering has used this API for visible break-in attempts since
-1.1.0. Pair its 1.2.1 update with Guard System 1.3.5 for accurate confirmation of
-new reports. Other guard calls through dialogue retain their existing behavior.
+1.1.0. Use Breaking and Entering 1.2.1 or later with this version.
 
 ## Features
 
@@ -131,6 +143,19 @@ Per-save configuration is written to:
 ```text
 BepInEx/config/SilverpineGuardSystem/guards.json
 ```
+
+## Regression tests
+
+After building Release, run from the project directory with .NET 9:
+
+```powershell
+dotnet run --project Tests/SilverpineGuardSystem.Tests.csproj -c Release
+```
+
+The checks exercise save migration, cell priority, timing, and guard dispatch,
+and inspect Harmony targets in the installed assemblies. If a local guard
+configuration exists, the test round-trips it in memory without writing to it.
+Unity navigation and conversation rendering still require an in-game check.
 
 ## Credits
 

@@ -1,4 +1,6 @@
-using System.Collections.Generic;
+#nullable enable annotations
+
+using System;
 using UnityEngine;
 
 namespace SilverpineGuardSystem;
@@ -21,32 +23,60 @@ public sealed partial class Plugin
         if (Instance.currentSave == null || !PersistenceZone.IsNPCInsidePersistenceZone(
                 PersistenceZoneName.Silverpine, caller.npcName)) return false;
 
-        List<NeuralNPC> guards = Instance.IsConfiguredGuard(caller)
+        reason = reason.Trim().TrimEnd('.').TrimEnd();
+        if (reason.Length == 0) return false;
+        NeuralNPC? guard = Instance.IsConfiguredGuard(caller)
             && caller.GetComponent<NPCRoutineExecutor>() != null
-                ? new List<NeuralNPC> { caller }
-                : Instance.GetRespondingGuards(caller);
-        bool dispatched = false;
-        foreach (NeuralNPC guard in guards)
-        {
-            NPCRoutineExecutor executor = guard.GetComponent<NPCRoutineExecutor>();
-            if (executor == null) continue;
-            // Do not stack response routines or replace an incident already under investigation.
-            if (Instance.IsManagedGuardResponse(guard)) continue;
-            string activity = "responding to " + caller.GetFinalName() + " calling the guards because "
-                + Player.Instance.playerName + " " + reason.Trim().TrimEnd('.');
-            var response = new NPCRoutine(activity, activity, activity, incident, new RoutineArgument_GuardResponse());
-            executor.StartOverrideRoutine(response);
-            if (!ReferenceEquals(executor.currentRoutine, response)) continue;
-            Instance.pendingGuardIncidents[GetNpcKey(guard)] = new GuardIncident
-            {
-                callerName = caller.GetFinalName(), reason = reason.Trim().TrimEnd('.')
-            };
-            guard.AddThingThatHappened(activity + ".", overwrite: true);
-            Log.LogInfo("Witnessed crime from " + caller.GetFinalName() + " dispatched " + guard.GetFinalName() + ": " + reason);
-            dispatched = true;
-        }
+                ? caller : ClosestResponder(caller, incident);
+        bool dispatched = TryDispatchGuard(caller, guard, reason, incident);
         if (dispatched)
             AnimationHelper.Instance.SpawnFloatingText("<color=\"red\">Called the guards!</color>", caller.transform);
         return dispatched;
+    }
+
+    private static NeuralNPC? ClosestResponder(NeuralNPC caller, Vector2Int incident)
+    {
+        NeuralNPC? closest = null;
+        long best = long.MaxValue;
+        foreach (NeuralNPC candidate in Instance.GetRespondingGuards(caller))
+        {
+            NPCRoutineExecutor executor = candidate.GetComponent<NPCRoutineExecutor>();
+            if (executor == null || executor.currentRoutine == null
+                || Instance.IsManagedGuardResponse(candidate)) continue;
+
+            Vector2Int position = candidate.transform.GetVector2IntPosition();
+            long distance = Math.Abs((long)position.x - incident.x)
+                + Math.Abs((long)position.y - incident.y);
+            if (closest == null || distance < best || (distance == best
+                && StringComparer.OrdinalIgnoreCase.Compare(
+                    candidate.GetFinalName(), closest.GetFinalName()) < 0))
+            {
+                best = distance;
+                closest = candidate;
+            }
+        }
+        return closest;
+    }
+
+    private static bool TryDispatchGuard(NeuralNPC caller, NeuralNPC? guard,
+        string reason, Vector2Int incident)
+    {
+        if (guard == null || Instance.IsManagedGuardResponse(guard)) return false;
+        NPCRoutineExecutor executor = guard.GetComponent<NPCRoutineExecutor>();
+        if (executor == null || executor.currentRoutine == null) return false;
+
+        string activity = "responding to " + caller.GetFinalName() + " calling the guards because "
+            + Player.Instance.playerName + " " + reason;
+        var response = new NPCRoutine(activity, activity, activity, incident, new RoutineArgument_GuardResponse());
+        executor.StartOverrideRoutine(response);
+        if (!ReferenceEquals(executor.currentRoutine, response)) return false;
+
+        Instance.pendingGuardIncidents[GetNpcKey(guard)] = new GuardIncident
+        {
+            callerName = caller.GetFinalName(), reason = reason
+        };
+        guard.AddThingThatHappened(activity + ".", overwrite: true);
+        Log.LogInfo("Witnessed crime from " + caller.GetFinalName() + " dispatched " + guard.GetFinalName() + ": " + reason);
+        return true;
     }
 }
